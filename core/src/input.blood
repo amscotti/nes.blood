@@ -1,0 +1,116 @@
+namespace nes
+
+pub struct InputError {
+    pub message: str
+}
+
+@derive(Copy)
+pub struct InputSpan {
+    pub start: u64
+    pub end: u64
+    pub player: u8
+    pub buttons: u8
+}
+
+priv fn input_err(move message: str) -> InputError {
+    InputError { message }
+}
+
+priv fn button_bit(name: str) -> u8 fails { InputError } {
+    match name {
+        "A" => 0x01,
+        "B" => 0x02,
+        "SELECT" => 0x04,
+        "START" => 0x08,
+        "UP" => 0x10,
+        "DOWN" => 0x20,
+        "LEFT" => 0x40,
+        "RIGHT" => 0x80,
+        _ => fail input_err("unknown button"),
+    }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_buttons(text: str) -> u8 fails { InputError } {
+    let t = std.text.trim(text)
+    if t.is_empty() {
+        return 0
+    }
+    let bits: u8 = 0
+    for p in std.text.split(t, "+") {
+        bits |= button_bit(ascii_upper(std.text.trim(p)))?
+    }
+    bits
+}
+
+priv fn parse_frame(s: str) -> u64 fails { InputError } {
+    try {
+        std.num.parse_u64(std.text.trim(s))?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            fail input_err("bad frame number")
+        }
+        std.Overflow { } => fail input_err("bad frame number"),
+    }
+}
+
+pub fn parse_input(text: str) -> Vec<InputSpan> fails { InputError } {
+    let spans: Vec<InputSpan> = []
+    for raw in std.text.split(text, "\n") {
+        let line = std.text.trim(raw)
+        if line.is_empty() || std.text.starts_with(line, "#") {
+            continue
+        }
+        let cut = try {
+            std.text.find(line, " ")?
+        } catch {
+            std.NotFound { } => fail input_err("input line needs a frame range and buttons"),
+        }
+        let range = line[..cut]
+        let rest = std.text.trim(line[cut..])
+        let player: u8 = 1
+        let button_text = rest.clone()
+        if std.text.starts_with(rest, "P2:") {
+            player = 2
+            button_text = std.text.trim(rest[3..])
+        }
+        let buttons = parse_buttons(button_text)?
+        let dash = try {
+            std.text.find(range, "-")?
+        } catch {
+            std.NotFound { } => fail input_err("input range must be START-END"),
+        }
+        let start = parse_frame(range[..dash])?
+        let end = parse_frame(range[dash + 1..])?
+        if start == 0 || end < start {
+            fail input_err("input frames are 1-based and inclusive")
+        }
+        spans.push(InputSpan { start, end, player, buttons })
+    }
+    spans
+}
+
+pub fn buttons_at(spans: [InputSpan], frame: u64, player: u8) -> u8 {
+    let bits: u8 = 0
+    for s in spans {
+        if s.player == player && frame >= s.start && frame <= s.end {
+            bits |= s.buttons
+        }
+    }
+    bits
+}

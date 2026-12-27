@@ -1,0 +1,1481 @@
+namespace nes
+
+priv fn blank_ines(prg_banks: u8, chr_banks: u8, flags6: u8, flags7: u8) -> Vec<u8> {
+    let rom: Vec<u8> = []
+    rom.push(0x4E)
+    rom.push(0x45)
+    rom.push(0x53)
+    rom.push(0x1A)
+    rom.push(prg_banks)
+    rom.push(chr_banks)
+    rom.push(flags6)
+    rom.push(flags7)
+    let i: u64 = 0
+    while i < 8 {
+        rom.push(0)
+        i += 1
+    }
+    let prg = prg_banks.to_u64() * 16384
+    i = 0
+    while i < prg {
+        rom.push(0)
+        i += 1
+    }
+    let chr = chr_banks.to_u64() * 8192
+    i = 0
+    while i < chr {
+        rom.push(0)
+        i += 1
+    }
+    rom
+}
+
+priv fn nrom_loop() -> Vec<u8> {
+    let rom = blank_ines(1, 1, 0, 0)
+    rom[16] = 0x4C
+    rom[17] = 0x00
+    rom[18] = 0x80
+    rom[16 + 0x3FFC] = 0x00
+    rom[16 + 0x3FFD] = 0x80
+    rom[16 + 0x3FFE] = 0x00
+    rom[16 + 0x3FFF] = 0x80
+    rom[16 + 0x3FFA] = 0x00
+    rom[16 + 0x3FFB] = 0x80
+    rom
+}
+
+priv fn put_code(mut rom: Vec<u8>, code: Vec<u8>) {
+    let i: u64 = 0
+    while i < code.len() {
+        rom[16 + i] = code[i]
+        i += 1
+    }
+}
+
+priv fn set_vec(mut rom: Vec<u8>, off: u64, lo: u8, hi: u8) {
+    rom[16 + off] = lo
+    rom[16 + off + 1] = hi
+}
+
+priv fn machine_with(code: Vec<u8>) -> Machine fails { CartError } {
+    let rom = nrom_loop()
+    put_code(mut rom, code)
+    Machine.power_on(Cart.load(rom)?)
+}
+
+priv fn step_n(mut m: Machine, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        m.step()
+        i += 1
+    }
+}
+
+test "lda immediate sets a and zn flags" {
+    let m = machine_with([0xA9, 0x42, 0x4C, 0x00, 0x80])?
+    let before = m.cpu.cycles
+    m.step()
+    assert m.cpu.a == 0x42
+    assert !m.cpu.flag(0x02)
+    assert !m.cpu.flag(0x80)
+    assert m.cpu.cycles == before + 2
+    let z = machine_with([0xA9, 0x00])?
+    z.step()
+    assert z.cpu.flag(0x02)
+    let n = machine_with([0xA9, 0x80])?
+    n.step()
+    assert n.cpu.flag(0x80)
+}
+
+test "adc overflow and carry flags" {
+    let m = machine_with([0xA9, 0x7F, 0x69, 0x01])?
+    m.step()
+    m.step()
+    assert m.cpu.a == 0x80
+    assert m.cpu.flag(0x40)
+    assert m.cpu.flag(0x80)
+    assert !m.cpu.flag(0x01)
+    let c = machine_with([0x38, 0xA9, 0xFF, 0x69, 0x01])?
+    step_n(mut c, 3)
+    assert c.cpu.a == 0x01
+    assert c.cpu.flag(0x01)
+    assert !c.cpu.flag(0x02)
+}
+
+test "sec clc and cmp set carry and zero" {
+    let m = machine_with([0x38, 0x18, 0xA9, 0x10, 0xC9, 0x10])?
+    m.step()
+    assert m.cpu.flag(0x01)
+    m.step()
+    assert !m.cpu.flag(0x01)
+    m.step()
+    m.step()
+    assert m.cpu.flag(0x02)
+    assert m.cpu.flag(0x01)
+}
+
+test "zero page and absolute addressing" {
+    let m = machine_with([0xA9, 0x5A, 0x85, 0x10, 0xA9, 0x00, 0xA5, 0x10, 0x8D, 0x00, 0x02, 0xAD, 0x00, 0x02])?
+    step_n(mut m, 6)
+    assert m.cpu.a == 0x5A
+    assert m.ram[0x10] == 0x5A
+    assert m.ram[0x200] == 0x5A
+}
+
+test "indexed addressing wraps zero page" {
+    let m = machine_with([0xA2, 0x01, 0xA9, 0x77, 0x85, 0x00, 0xA9, 0x00, 0xB5, 0xFF])?
+    step_n(mut m, 5)
+    assert m.cpu.a == 0x77
+}
+
+test "absolute x page cross costs an extra cycle" {
+    let near = machine_with([0xA2, 0x01, 0xBD, 0x00, 0x80])?
+    near.step()
+    let start = near.cpu.cycles
+    near.step()
+    assert near.cpu.cycles == start + 4
+    let far = machine_with([0xA2, 0x01, 0xBD, 0xFF, 0x80])?
+    far.step()
+    let start2 = far.cpu.cycles
+    far.step()
+    assert far.cpu.cycles == start2 + 5
+}
+
+test "jmp jsr and rts" {
+    let m = machine_with([0x20, 0x06, 0x80, 0x4C, 0x03, 0x80, 0xA9, 0x33, 0x60])?
+    m.step()
+    assert m.cpu.pc == 0x8006
+    m.step()
+    assert m.cpu.a == 0x33
+    m.step()
+    assert m.cpu.pc == 0x8003
+}
+
+test "brk jumps through the irq vector and sets i" {
+    let rom = nrom_loop()
+    rom[16] = 0x00
+    set_vec(mut rom, 0x3FFE, 0x00, 0x81)
+    rom[16 + 0x0100] = 0xA9
+    rom[16 + 0x0101] = 0x5A
+    rom[16 + 0x0102] = 0x85
+    rom[16 + 0x0103] = 0x20
+    rom[16 + 0x0104] = 0x40
+    let m = Machine.power_on(Cart.load(rom)?)
+    m.step()
+    assert m.cpu.pc == 0x8100
+    assert m.cpu.flag(0x04)
+    m.step()
+    m.step()
+    assert m.ram[0x20] == 0x5A
+    m.step()
+    assert m.cpu.pc == 0x8002
+}
+
+test "nmi uses the nmi vector when vblank nmi is enabled" {
+    let rom = nrom_loop()
+    set_vec(mut rom, 0x3FFA, 0x00, 0x81)
+    rom[16 + 0x0100] = 0xA9
+    rom[16 + 0x0101] = 0x3C
+    rom[16 + 0x0102] = 0x85
+    rom[16 + 0x0103] = 0x21
+    rom[16 + 0x0104] = 0x40
+    let m = Machine.power_on(Cart.load(rom)?)
+    m.write(0x2000, 0x80)
+    let frames: u64 = 0
+    while frames < 3 && m.ram[0x21] != 0x3C {
+        m.run_one_frame()
+        frames += 1
+    }
+    assert m.ram[0x21] == 0x3C
+}
+
+test "irq fires from the apu frame counter after cli" {
+    let rom = nrom_loop()
+    set_vec(mut rom, 0x3FFE, 0x00, 0x81)
+    rom[16 + 0x0100] = 0xA9
+    rom[16 + 0x0101] = 0x11
+    rom[16 + 0x0102] = 0x85
+    rom[16 + 0x0103] = 0x22
+    rom[16 + 0x0104] = 0x40
+    let m = Machine.power_on(Cart.load(rom)?)
+    m.write(0x4017, 0x00)
+    m.cpu.set_flag(0x04, false)
+    let steps: u64 = 0
+    while steps < 20000 && m.ram[0x22] != 0x11 {
+        m.step()
+        steps += 1
+    }
+    assert m.ram[0x22] == 0x11
+}
+
+test "ppu status read clears vblank without requiring nmi enable" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.run_one_frame()
+    let status = m.read(0x2002)
+    assert (status & 0x80) != 0
+    let again = m.read(0x2002)
+    assert (again & 0x80) == 0
+}
+
+test "ppu nmi flag is separate from the vblank status bit" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x2000, 0x80)
+    m.run_one_frame()
+    assert m.ppu.vbl_nmi
+    let _ = m.read(0x2002)
+    assert (m.ppu.status & 0x80) == 0
+}
+
+test "ppu vram increment one and thirty two" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x2000, 0)
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x00)
+    m.write(0x2007, 0x11)
+    m.write(0x2007, 0x22)
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x00)
+    let _ = m.read(0x2007)
+    assert m.read(0x2007) == 0x11
+    assert m.read(0x2007) == 0x22
+    m.write(0x2000, 0x04)
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x00)
+    m.write(0x2007, 0x33)
+    m.write(0x2007, 0x44)
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x00)
+    let _ = m.read(0x2007)
+    assert m.read(0x2007) == 0x33
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x20)
+    let _ = m.read(0x2007)
+    assert m.read(0x2007) == 0x44
+}
+
+test "ppu scroll writes fine x and nametable bits" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x2005, 0x1D)
+    m.write(0x2005, 0x2A)
+    assert m.ppu.fine_x == 5
+    assert (m.ppu.t & 0x001F) == 3
+}
+
+test "oam write increments oamaddr and reads back" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x2003, 0x04)
+    m.write(0x2004, 0xAB)
+    assert m.ppu.oam_addr == 0x05
+    m.write(0x2003, 0x04)
+    assert m.read(0x2004) == 0xAB
+}
+
+test "sprite 0 hit sets status bit 6" {
+    let rom = nrom_loop()
+    let chr: u64 = 16416
+    let solid: u8 = 0xFF
+    let i: u64 = 0
+    while i < 16 {
+        rom[chr + i] = solid
+        i += 1
+    }
+    let m = Machine.power_on(Cart.load(rom)?)
+    m.write(0x2006, 0x3F)
+    m.write(0x2006, 0x00)
+    m.write(0x2007, 0x0F)
+    m.write(0x2006, 0x3F)
+    m.write(0x2006, 0x01)
+    m.write(0x2007, 0x16)
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x00)
+    let col: u8 = 0
+    while col < 32 {
+        m.write(0x2007, 1)
+        col += 1
+    }
+    m.write(0x2003, 0)
+    m.write(0x2004, 0)
+    m.write(0x2004, 1)
+    m.write(0x2004, 0)
+    m.write(0x2004, 8)
+    m.write(0x2005, 0)
+    m.write(0x2005, 0)
+    m.write(0x2006, 0)
+    m.write(0x2006, 0)
+    m.write(0x2001, 0x1E)
+    m.run_one_frame()
+    m.run_one_frame()
+    assert (m.ppu.status & 0x40) != 0
+}
+
+test "apu length counter enable and status bits" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x4015, 0x01)
+    m.write(0x4003, 0x08)
+    let st = m.read(0x4015)
+    assert (st & 0x01) != 0
+    m.write(0x4015, 0x00)
+    let off = m.read(0x4015)
+    assert (off & 0x01) == 0
+}
+
+test "apu length counter clocks down on half frames" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x4015, 0x01)
+    m.write(0x4000, 0x10)
+    m.write(0x4003, 0x18)
+    let start = m.apu.pulse1.length
+    assert start > 0
+    let i: u64 = 0
+    while i < 16000 {
+        m.tick()
+        i += 1
+    }
+    assert m.apu.pulse1.length < start
+}
+
+test "apu frame irq sets status bit 6 and inhibit clears it" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x4017, 0x00)
+    let i: u64 = 0
+    while i < 30000 {
+        m.tick()
+        i += 1
+    }
+    let st = m.read(0x4015)
+    assert (st & 0x40) != 0
+    m.write(0x4017, 0x40)
+    let i2: u64 = 0
+    while i2 < 30000 {
+        m.tick()
+        i2 += 1
+    }
+    let quiet = m.read(0x4015)
+    assert (quiet & 0x40) == 0
+}
+
+test "dmc enable reports remaining bytes" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.write(0x4010, 0x0F)
+    m.write(0x4012, 0)
+    m.write(0x4013, 1)
+    m.write(0x4015, 0x10)
+    assert m.apu.dmc.bytes_left > 0
+    let st = m.read(0x4015)
+    assert (st & 0x10) != 0
+    m.write(0x4015, 0)
+    assert m.apu.dmc.bytes_left == 0
+}
+
+test "ines rejects a bad magic and an unsupported mapper" {
+    let bad = blank_ines(1, 1, 0, 0)
+    bad[0] = 0
+    let bad_magic = try {
+        Cart.load(bad)?
+        false
+    } catch {
+        CartError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad_magic
+    let mapper5 = blank_ines(1, 1, 0x50, 0)
+    let bad_mapper = try {
+        Cart.load(mapper5)?
+        false
+    } catch {
+        CartError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad_mapper
+}
+
+test "nes 2.0 header parses mapper and ram size" {
+    let rom = blank_ines(1, 1, 0x12, 0x08)
+    rom[10] = 0x70
+    let cart = Cart.load(rom)?
+    assert cart.mapper == 1
+    assert cart.prg_ram.len() == 8192
+}
+
+test "mapper 0 mirrors the 16kb prg bank" {
+    let rom = nrom_loop()
+    rom[16] = 0xA5
+    let cart = Cart.load(rom)?
+    assert cart.cpu_read(0x8000) == .Some(0xA5)
+    assert cart.cpu_read(0xC000) == .Some(0xA5)
+}
+
+test "mapper 2 switches the low prg bank and keeps the last bank fixed" {
+    let rom = blank_ines(2, 1, 0x20, 0)
+    rom[16] = 0x11
+    rom[16 + 16384] = 0x22
+    let cart = Cart.load(rom)?
+    assert cart.mapper == 2
+    assert cart.cpu_read(0x8000) == .Some(0x11)
+    assert cart.cpu_read(0xC000) == .Some(0x22)
+    cart.cpu_write(0x8000, 1, 10)
+    assert cart.cpu_read(0x8000) == .Some(0x22)
+    assert cart.cpu_read(0xC000) == .Some(0x22)
+}
+
+test "mapper 3 switches chr banks" {
+    let rom = blank_ines(1, 2, 0x30, 0)
+    rom[16 + 16384] = 0xAA
+    rom[16 + 16384 + 8192] = 0xBB
+    let cart = Cart.load(rom)?
+    assert cart.mapper == 3
+    assert cart.chr_read(0) == 0xAA
+    cart.cpu_write(0x8000, 1, 4)
+    assert cart.chr_read(0) == 0xBB
+}
+
+test "mmc1 consecutive writes are ignored and prg ram dirty is tracked" {
+    let rom = nrom_loop()
+    rom[6] = 0x12
+    let cart = Cart.load(rom)?
+    cart.cpu_write(0x8000, 1, 10)
+    assert cart.state is .Mmc1 { count: 1, .. }
+    cart.cpu_write(0x8000, 1, 11)
+    assert cart.state is .Mmc1 { count: 1, .. }
+    cart.cpu_write(0x6000, 0x44, 20)
+    assert cart.prg_ram[0] == 0x44
+    assert cart.prg_ram_dirty
+}
+
+test "mmc3 switches prg banks and clocks the irq counter" {
+    let rom = blank_ines(2, 1, 0x40, 0)
+    rom[16] = 0xA0
+    rom[16 + 8192] = 0xA1
+    rom[16 + 16384] = 0xA2
+    rom[16 + 24576] = 0xA3
+    let cart = Cart.load(rom)?
+    assert cart.mapper == 4
+    cart.cpu_write(0x8000, 6, 1)
+    cart.cpu_write(0x8001, 1, 2)
+    assert cart.cpu_read(0x8000) == .Some(0xA1)
+    cart.cpu_write(0xC000, 1, 3)
+    cart.cpu_write(0xC001, 0, 4)
+    cart.cpu_write(0xE001, 0, 5)
+    let clocks: u8 = 0
+    while clocks < 3 {
+        let low: u8 = 0
+        while low < 3 {
+            cart.ppu_a12(0x0000)
+            low += 1
+        }
+        cart.ppu_a12(0x1000)
+        clocks += 1
+    }
+    assert cart.irq()
+    cart.cpu_write(0xE000, 0, 6)
+    assert !cart.irq()
+}
+
+test "save state file rejects a wrong version" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    let file = m.save_state_file()
+    file[4] = 99
+    let bad = try {
+        m.load_state_file(file)?
+        false
+    } catch {
+        StateError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad
+}
+
+test "rewind bounds wrap and held-button timing" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    let empty = Rewind.for_seconds(1)
+    assert !empty.step_back(mut m)
+    let rewind = Rewind.for_seconds(1)
+    m.set_buttons(1, 0x01)
+    let i: u64 = 0
+    while i < 6 {
+        m.run_one_frame()
+        rewind.note_frame(m)
+        i += 1
+    }
+    m.set_buttons(1, 0)
+    rewind.sync_tip(m)
+    assert rewind.frames_back(mut m, 2) == 2
+    assert m.ppu.frame == 4
+    let small = Rewind.for_seconds(1)
+    small.max = 2
+    small.slots = [[], []]
+    let k: u64 = 0
+    while k < 12 {
+        m.run_one_frame()
+        small.note_frame(m)
+        k += 1
+    }
+    assert small.count == 2
+    assert small.step_back(mut m)
+}
+
+test "settings parses json and falls back to defaults" {
+    let s = parse_settings("{\"scale\":4,\"volume\":40,\"mute\":1,\"rewind_seconds\":20,\"aspect\":1,\"fullscreen\":0,\"last_rom\":\"/tmp/game.nes\"}")
+    assert s.scale == 4
+    assert s.volume == 40
+    assert s.mute == 1
+    assert s.rewind_seconds == 20
+    assert s.aspect == 1
+    assert s.last_rom == "/tmp/game.nes"
+    let bad = parse_settings("not json")
+    assert bad.scale == -1
+    assert bad.last_rom == ""
+    let empty = parse_settings("{}")
+    assert empty.volume == -1
+}
+
+test "rewind single live tip fails without mutating" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    let rewind = Rewind.for_seconds(1)
+    m.run_one_frame()
+    rewind.note_frame(m)
+    m.run_one_frame()
+    rewind.note_frame(m)
+    rewind.sync_tip(m)
+    assert rewind.count == 1
+    assert m.ppu.frame == 2
+    assert !rewind.step_back(mut m)
+    assert rewind.count == 1
+    assert m.ppu.frame == 2
+}
+
+priv fn battery_rom() -> Vec<u8> {
+    let rom = nrom_loop()
+    rom[6] = 0x02
+    rom
+}
+
+test "mcp json-rpc errors and sram_path battery handling" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nes_blood")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let rom_path = root.clone()
+        rom_path.push("/battery.nes")
+        std.sys.Fs.write(rom_path, battery_rom())?
+        let sav = root.clone()
+        sav.push("/custom.sav")
+        let bad = root.clone()
+        bad.push("/bad.sav")
+        let bad_bytes: Vec<u8> = [0x00, 0x01]
+        std.sys.Fs.write(bad, bad_bytes)?
+        let s = Session.new()
+        let parse = s.handle("{")
+        assert std.text.contains(parse, "parse error")
+        let missing = s.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}")
+        assert std.text.contains(missing, "\"error\"")
+        let wrong = s.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_path\",\"sram_path\":\"$bad\"}}}")
+        assert std.text.contains(wrong, "battery save size")
+        std.sys.Fs.write(sav, Vec.filled(8192, 0xA5))?
+        let loaded = s.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_path\",\"sram_path\":\"$sav\"}}}")
+        assert std.text.contains(loaded, "\"isError\":false")
+        assert s.machine.cart.prg_ram[0] == 0xA5
+        assert s.resolved_sav_path() == sav
+        s.machine.cart.prg_ram[0] = 0x5A
+        s.machine.cart.prg_ram_dirty = true
+        let reset = s.handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"reset\",\"arguments\":{}}}")
+        assert std.text.contains(reset, "\"isError\":false")
+        let flushed = std.sys.Fs.read(sav)?
+        assert flushed[0] == 0x5A
+        s.machine.cart.prg_ram[1] = 0x77
+        s.machine.cart.prg_ram_dirty = true
+        let other = root.clone()
+        other.push("/other.nes")
+        std.sys.Fs.write(other, battery_rom())?
+        let switched = s.handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$other\",\"sram_path\":\"$sav\"}}}")
+        assert std.text.contains(switched, "\"isError\":false")
+        let after = std.sys.Fs.read(sav)?
+        assert after[1] == 0x77
+    }
+}
+
+priv fn zip_u16(mut out: Vec<u8>, v: u16) {
+    out.push(v.to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+priv fn zip_u32(mut out: Vec<u8>, v: u32) {
+    out.push(v.to_u8())
+    out.push((v >> 8).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 24).to_u8())
+}
+
+priv fn make_zip(name: str, payload: Vec<u8>, stored: bool) -> Vec<u8> {
+    let data = if stored { payload.clone() } else { std.compress.deflate.deflate(payload) }
+    let crc = std.hash.crc32(payload)
+    let method: u16 = if stored { 0 } else { 8 }
+    let out: Vec<u8> = []
+    out.push(0x50)
+    out.push(0x4B)
+    out.push(0x03)
+    out.push(0x04)
+    zip_u16(mut out, 20)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, method)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 0)
+    zip_u32(mut out, crc)
+    zip_u32(mut out, data.len().to_u32())
+    zip_u32(mut out, payload.len().to_u32())
+    zip_u16(mut out, name.len().to_u16())
+    zip_u16(mut out, 0)
+    let i: u64 = 0
+    while i < name.len() {
+        out.push(name.byte(i))
+        i += 1
+    }
+    out.append_copy(data)
+    let cd = out.len()
+    out.push(0x50)
+    out.push(0x4B)
+    out.push(0x01)
+    out.push(0x02)
+    zip_u16(mut out, 20)
+    zip_u16(mut out, 20)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, method)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 0)
+    zip_u32(mut out, crc)
+    zip_u32(mut out, data.len().to_u32())
+    zip_u32(mut out, payload.len().to_u32())
+    zip_u16(mut out, name.len().to_u16())
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 0)
+    zip_u32(mut out, 0)
+    zip_u32(mut out, 0)
+    i = 0
+    while i < name.len() {
+        out.push(name.byte(i))
+        i += 1
+    }
+    let cd_size = out.len() - cd
+    out.push(0x50)
+    out.push(0x4B)
+    out.push(0x05)
+    out.push(0x06)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 0)
+    zip_u16(mut out, 1)
+    zip_u16(mut out, 1)
+    zip_u32(mut out, cd_size.to_u32())
+    zip_u32(mut out, cd.to_u32())
+    zip_u16(mut out, 0)
+    out
+}
+
+test "zip extracts a stored nes entry" {
+    let rom = nrom_loop()
+    let zip = make_zip("game.nes", rom, true)
+    let got = extract_nes_from_zip(zip)?
+    assert got.len() == rom.len()
+    assert got[0] == 0x4E
+    let cart = Cart.load(got)?
+    assert cart.mapper == 0
+}
+
+test "zip extracts a deflated nes entry" {
+    let rom = nrom_loop()
+    let zip = make_zip("game.NES", rom, false)
+    let got = extract_nes_from_zip(zip)?
+    assert got.len() == rom.len()
+    assert got[1] == 0x45
+}
+
+test "zip without a nes entry is rejected" {
+    let zip = make_zip("readme.txt", [0x41, 0x42], true)
+    let bad = try {
+        extract_nes_from_zip(zip)?
+        false
+    } catch {
+        RomError { message } => {
+            assert std.text.contains(message, "no .nes")
+            true
+        },
+    }
+    assert bad
+}
+
+test "corrupt zip is rejected" {
+    let bad_bytes: Vec<u8> = [0x50, 0x4B, 0x00, 0x01, 0x02]
+    let bad = try {
+        extract_nes_from_zip(bad_bytes)?
+        false
+    } catch {
+        RomError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad
+}
+
+test "controls json remaps player keys and rejects invalid json" {
+    let binds = parse_controls("{\"player1\":{\"a\":\"Q\",\"b\":\"W\"},\"player2\":{\"start\":\"P\"}}")
+    assert binds.p1[0] == "Q"
+    assert binds.p1[1] == "W"
+    assert binds.p1[2] == "Right Shift"
+    assert binds.p2[3] == "P"
+    assert binds.p2[0] == "H"
+    assert binds.warnings.len() == 0
+    let bad = parse_controls("{")
+    assert bad.warnings.len() > 0
+    assert bad.p1[0] == "X"
+}
+
+test "player 2 buttons are read from 4017" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    m.set_buttons(1, 0)
+    m.set_buttons(2, 0x01)
+    m.write(0x4016, 1)
+    assert (m.read(0x4017) & 1) == 1
+    assert (m.read(0x4016) & 1) == 0
+    m.set_buttons(2, 0x80)
+    m.write(0x4016, 1)
+    m.write(0x4016, 0)
+    let i: u8 = 0
+    let last: u8 = 0
+    while i < 8 {
+        last = m.read(0x4017) & 1
+        i += 1
+    }
+    assert last == 1
+}
+
+test "mapper 7 switches 32kb prg banks and one-screen mirroring" {
+    let rom = blank_ines(4, 0, 0x70, 0)
+    rom[16] = 0x11
+    rom[16 + 32768] = 0x22
+    let cart = Cart.load(rom)?
+    assert cart.mapper == 7
+    assert cart.chr_ram
+    assert cart.mirror == Mirror.Single0
+    assert cart.cpu_read(0x8000) == .Some(0x11)
+    cart.cpu_write(0x8000, 1, 1)
+    assert cart.cpu_read(0x8000) == .Some(0x22)
+    cart.cpu_write(0xFFFF, 0x10, 2)
+    assert cart.mirror == Mirror.Single1
+    let m = Machine.power_on(Cart.load(rom)?)
+    m.cart.cpu_write(0x8000, 0x10, 3)
+    m.write(0x2006, 0x20)
+    m.write(0x2006, 0x00)
+    m.write(0x2007, 0xAB)
+    m.write(0x2006, 0x2C)
+    m.write(0x2006, 0x00)
+    let _ = m.read(0x2007)
+    assert m.read(0x2007) == 0xAB
+}
+
+test "mapper 9 switches prg chr latches and mirroring" {
+    let rom = blank_ines(8, 2, 0x90, 0)
+    let b: u64 = 0
+    while b < 16 {
+        rom[16 + b * 8192] = (0x30 + b).to_u8()
+        b += 1
+    }
+    let chr = 16 + 8 * 16384
+    rom[chr] = 0xA0
+    rom[chr + 4096] = 0xA1
+    rom[chr + 8192] = 0xA2
+    rom[chr + 12288] = 0xA3
+    let cart = Cart.load(rom)?
+    assert cart.mapper == 9
+    assert cart.cpu_read(0x8000) == .Some(0x30)
+    assert cart.cpu_read(0xA000) == .Some(0x3D)
+    assert cart.cpu_read(0xC000) == .Some(0x3E)
+    assert cart.cpu_read(0xE000) == .Some(0x3F)
+    cart.cpu_write(0xA000, 2, 1)
+    assert cart.cpu_read(0x8000) == .Some(0x32)
+    assert cart.cpu_read(0xE000) == .Some(0x3F)
+    cart.cpu_write(0xC000, 2, 2)
+    cart.cpu_write(0xB000, 1, 3)
+    assert cart.chr_read(0) == 0xA2
+    let _ = cart.chr_read(0x0FD8)
+    assert cart.state is .Mmc2 { latch0: 0xFD, .. }
+    assert cart.chr_read(0) == 0xA1
+    cart.cpu_write(0xF000, 1, 4)
+    assert cart.mirror == Mirror.Horizontal
+    cart.cpu_write(0xF000, 0, 5)
+    assert cart.mirror == Mirror.Vertical
+}
+
+test "mapper 7 and 9 save states round trip" {
+    let ax = blank_ines(4, 0, 0x70, 0)
+    ax[16] = 0x11
+    ax[16 + 32768] = 0x22
+    let m7 = Machine.power_on(Cart.load(ax)?)
+    m7.cart.cpu_write(0x8000, 0x11, 1)
+    let file7 = m7.save_state_file()
+    m7.cart.cpu_write(0x8000, 0, 2)
+    assert m7.load_state_file(file7)?
+    assert m7.cart.state is .Axrom { bank: 1 }
+    assert m7.cart.mirror == Mirror.Single1
+    assert m7.cart.cpu_read(0x8000) == .Some(0x22)
+    let mmc = blank_ines(8, 2, 0x90, 0)
+    let n = Machine.power_on(Cart.load(mmc)?)
+    n.cart.cpu_write(0xA000, 3, 1)
+    n.cart.cpu_write(0xB000, 1, 2)
+    n.cart.cpu_write(0xC000, 2, 3)
+    let _ = n.cart.chr_read(0x0FD8)
+    n.cart.cpu_write(0xF000, 0, 4)
+    let file9 = n.save_state_file()
+    n.cart.cpu_write(0xA000, 0, 5)
+    let _ = n.cart.chr_read(0x0FE8)
+    assert n.load_state_file(file9)?
+    assert n.cart.state is .Mmc2 { prg: 3, chr0_fd: 1, chr0_fe: 2, latch0: 0xFD, .. }
+    assert n.cart.mirror == Mirror.Vertical
+}
+
+priv fn build_legacy_file(m: Machine, version: u32, sample_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(196608)
+    out.push_byte(m.cpu.a)
+    out.push_byte(m.cpu.x)
+    out.push_byte(m.cpu.y)
+    out.push_byte(m.cpu.sp)
+    out.push_byte(m.cpu.p)
+    out.push_u16_le(m.cpu.pc)
+    out.push_u64_le(m.cpu.cycles)
+    out.push_byte(if m.cpu.nmi_pending { 1 } else { 0 })
+    out.push_byte(if m.cpu.nmi_defer { 1 } else { 0 })
+    out.push_u64_le(0) // dead nmi_cycle
+    out.push_byte(if m.cpu.jammed { 1 } else { 0 })
+    out.push_u64_le(m.ram.len())
+    out.push_bytes(m.ram)
+    out.push_byte(m.open_bus)
+    out.push_byte(m.pad1.buttons)
+    out.push_byte(m.pad1.shift)
+    out.push_byte(if m.pad1.strobe { 1 } else { 0 })
+    out.push_byte(m.pad2.buttons)
+    out.push_byte(m.pad2.shift)
+    out.push_byte(if m.pad2.strobe { 1 } else { 0 })
+    out.push_byte(m.dma_page)
+    out.push_byte(if m.odd_cpu { 1 } else { 0 })
+    out.push_byte(0) // dead nmi_before_cycle
+    out.push_byte(if m.nmi_after_two_dots { 1 } else { 0 })
+    out.push_u64_le(m.ppu.vram.len())
+    out.push_bytes(m.ppu.vram)
+    out.push_u64_le(m.ppu.palette.len())
+    out.push_bytes(m.ppu.palette)
+    out.push_u64_le(m.ppu.oam.len())
+    out.push_bytes(m.ppu.oam)
+    out.push_byte(m.ppu.ctrl)
+    out.push_byte(m.ppu.mask)
+    out.push_byte(m.ppu.status)
+    out.push_byte(m.ppu.oam_addr)
+    out.push_u16_le(m.ppu.v)
+    out.push_u16_le(m.ppu.t)
+    out.push_byte(m.ppu.fine_x)
+    out.push_byte(if m.ppu.w { 1 } else { 0 })
+    out.push_byte(m.ppu.read_buf)
+    out.push_u16_le(m.ppu.scanline)
+    out.push_u16_le(m.ppu.dot)
+    out.push_byte(if m.ppu.odd { 1 } else { 0 })
+    out.push_u64_le(m.ppu.frame)
+    out.push_byte(0) // dead nmi_line
+    out.push_byte(if m.ppu.nmi_edge { 1 } else { 0 })
+    out.push_byte(m.ppu.open_bus)
+    out.push_u64_le(m.ppu.fb.len())
+    out.push_bytes(m.ppu.fb)
+    out.push_u64_le(61440)
+    for y in 0u64..240 {
+        for x in 0u64..256 {
+            let v: i16 = if y == 4 && x == 4 { 0x42 } else { -1 }
+            out.push_u16_le(v.to_u16())
+        }
+    }
+    out.push_byte(0) // mirror
+    out.push_u16_le(m.ppu.bg_shift_lo)
+    out.push_u16_le(m.ppu.bg_shift_hi)
+    out.push_u16_le(m.ppu.at_shift_lo)
+    out.push_u16_le(m.ppu.at_shift_hi)
+    out.push_byte(if m.ppu.at_latch_lo { 1 } else { 0 })
+    out.push_byte(if m.ppu.at_latch_hi { 1 } else { 0 })
+    out.push_byte(m.ppu.nt_byte)
+    out.push_byte(m.ppu.at_byte)
+    out.push_byte(m.ppu.bg_lo)
+    out.push_byte(m.ppu.bg_hi)
+    out.push_u64_le(m.ppu.sec_oam.len())
+    out.push_bytes(m.ppu.sec_oam)
+    out.push_byte(m.ppu.spr_count)
+    for i in 0u64..8 {
+        out.push_byte(m.ppu.spr_lo[i])
+        out.push_byte(m.ppu.spr_hi[i])
+        out.push_byte(m.ppu.spr_attr[i])
+        out.push_byte(m.ppu.spr_x[i])
+    }
+    out.push_byte(if m.ppu.spr_zero_here { 1 } else { 0 })
+    for _ in 0u64..6 {
+        out.push_byte(0) // dead eval_*/overflow_search
+    }
+    out.push_byte(if m.ppu.suppress_vbl { 1 } else { 0 })
+    out.push_u16_le(m.ppu.bus_addr)
+    out.push_byte(if m.ppu.vbl_nmi { 1 } else { 0 })
+    out.push_byte(if m.ppu.skip_render { 1 } else { 0 })
+    out.push_u64_le(m.cart.prg_ram.len())
+    out.push_bytes(m.cart.prg_ram)
+    if version < 3 || m.cart.chr_ram {
+        out.push_u64_le(m.cart.chr.len())
+        out.push_bytes(m.cart.chr)
+    }
+    out.push_byte(if m.cart.prg_ram_enable { 1 } else { 0 })
+    out.push_byte(if m.cart.prg_ram_write { 1 } else { 0 })
+    // legacy flat mapper fields
+    out.push_byte(0x10) // mmc1_shift
+    out.push_byte(0) // mmc1_count
+    out.push_byte(0x0C) // mmc1_ctrl
+    out.push_byte(0) // mmc1_chr0
+    out.push_byte(0) // mmc1_chr1
+    out.push_byte(0) // mmc1_prg
+    out.push_byte(0) // bank
+    out.push_byte(0) // mmc3_bank_select
+    for _ in 0u64..8 { out.push_byte(0) } // mmc3_regs
+    out.push_byte(0) // irq_latch
+    out.push_byte(0) // irq_counter
+    out.push_byte(0) // irq_reload
+    out.push_byte(0) // irq_enable
+    out.push_byte(0) // irq_pending
+    out.push_byte(0) // a12
+    out.push_byte(0) // a12_low_cycles
+    // APU pulse1 + pulse2
+    for _ in 0u64..2 {
+        out.push_byte(0) // enabled
+        out.push_byte(0) // duty
+        out.push_byte(0) // halt
+        out.push_byte(0) // constant
+        out.push_byte(0) // volume
+        out.push_u16_le(0) // timer
+        out.push_u16_le(0) // timer_cur
+        out.push_byte(0) // seq
+        out.push_byte(0) // length
+        out.push_byte(0) // sweep_enable
+        out.push_byte(0) // sweep_period
+        out.push_byte(0) // sweep_negate
+        out.push_byte(0) // sweep_shift
+        out.push_byte(0) // sweep_reload
+        out.push_byte(0) // sweep_div
+        out.push_byte(0) // envelope_start
+        out.push_byte(0) // envelope_div
+        out.push_byte(0) // envelope_decay
+        out.push_byte(0) // ones
+    }
+    // triangle
+    out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0)
+    out.push_u16_le(0); out.push_u16_le(0); out.push_byte(0); out.push_byte(0)
+    // noise
+    out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0)
+    out.push_u16_le(0); out.push_u16_le(1); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0)
+    // dmc
+    out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_u16_le(0); out.push_byte(0)
+    out.push_u16_le(0); out.push_u16_le(0); out.push_u16_le(0); out.push_u16_le(0)
+    out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0)
+    // frame + capture + cycle + sample_acc
+    out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_u16_le(0); out.push_byte(0); out.push_byte(0)
+    out.push_byte(0); out.push_byte(0); out.push_u64_le(0); out.push_u32_le(0)
+    if version < 3 {
+        out.push_u64_le(sample_count)
+        for _ in 0u64..sample_count {
+            out.push_u16_le(0x1234)
+        }
+    }
+    // tail
+    out.push_byte(0) // prg_ram_dirty
+    out.push_u32_le(m.cart.rom_crc)
+    out.push_byte(0) // mmc1_wrote
+    out.push_u64_le(0) // mmc1_last_cycle
+    // v2/v3 8-byte mapper 7/9 tail (omitted in v1)
+    if version >= 2 {
+        out.push_byte(0); out.push_byte(0); out.push_byte(0); out.push_byte(0)
+        out.push_byte(0); out.push_byte(0); out.push_byte(0xFE); out.push_byte(0xFE)
+    }
+    let payload = out.into_vec()
+    let file = std.bytes.Bytes.with_capacity(20 + payload.len())
+    file.push_str("BNES")
+    file.push_u32_le(version)
+    file.push_u32_le(m.cart.rom_crc)
+    file.push_u32_le(payload.len().to_u32())
+    file.push_bytes(payload)
+    file.push_u32_le(std.hash.crc32(payload))
+    file.into_vec()
+}
+
+test "v4 state syncs wave 1 fields and shrinks tile_fb" {
+    let m = Machine.power_on(Cart.load(nrom_loop())?)
+    assert m.ppu.tile_fb.len() == 960
+    assert m.ppu.bg_tile_nonempty.len() == 960
+    m.apu.hpf_prev_in = 0.25
+    m.apu.hpf_prev_out = -0.125
+    m.ppu.nt_cur = 0x11
+    m.ppu.nt_next = 0x22
+    m.ppu.bg_tile_nonempty[17] = 1
+    m.ppu.tile_fb[17] = 0x33
+    m.ppu.a12_div = 7
+    let saved = m.save_state_file()
+    m.apu.hpf_prev_in = 0.0
+    m.apu.hpf_prev_out = 0.0
+    m.ppu.nt_cur = 0
+    m.ppu.nt_next = 0
+    m.ppu.bg_tile_nonempty[17] = 0
+    m.ppu.tile_fb[17] = -1
+    m.ppu.a12_div = 0
+    assert m.load_state_file(saved)?
+    assert m.apu.hpf_prev_in == 0.25
+    assert m.apu.hpf_prev_out == -0.125
+    assert m.ppu.nt_cur == 0x11
+    assert m.ppu.nt_next == 0x22
+    assert m.ppu.bg_tile_nonempty[17] == 1
+    assert m.ppu.tile_fb[17] == 0x33
+    assert m.ppu.a12_div == 7
+}
+
+test "legacy v3 state file decodes cleanly via machine and mcp" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("legacy.bnes")?
+        let s = Session.new()
+        s.machine = Machine.power_on(Cart.load(nrom_loop())?)
+        s.loaded = true
+        s.rom_name = "test"
+        s.machine.ram[5] = 0xAB
+        s.machine.ppu.nt_cur = 0x77
+        s.machine.apu.hpf_prev_in = 0.5
+        let legacy = build_legacy_file(s.machine, 3, 0)
+        std.sys.Fs.write(path, legacy)?
+        s.machine.ram[5] = 0
+        let msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state_file\",\"arguments\":{\"path\":\"$path\"}}}"
+        let reply = s.handle(msg)
+        assert std.text.contains(reply, "\"isError\":false")
+        assert s.machine.ram[5] == 0xAB
+        assert s.machine.ppu.tile_fb.len() == 960
+        assert s.machine.ppu.tile_fb[0] == 0x42
+        assert s.machine.ppu.nt_cur == 0
+        assert s.machine.apu.hpf_prev_in == 0.0
+    }
+}
+
+test "cpu interrupt preserves pending nmi across brk and irq" {
+    let rom = nrom_loop()
+    // BRK at $8000 -> IRQ vector $8100 (LDA #$5A; STA $20; RTI)
+    rom[16] = 0x00
+    set_vec(mut rom, 0x3FFE, 0x00, 0x81)
+    rom[16 + 0x0100] = 0xA9
+    rom[16 + 0x0101] = 0x5A
+    rom[16 + 0x0102] = 0x85
+    rom[16 + 0x0103] = 0x20
+    rom[16 + 0x0104] = 0x40
+    // NMI vector $8200 (LDA #$3C; STA $21; RTI)
+    set_vec(mut rom, 0x3FFA, 0x00, 0x82)
+    rom[16 + 0x0200] = 0xA9
+    rom[16 + 0x0201] = 0x3C
+    rom[16 + 0x0202] = 0x85
+    rom[16 + 0x0203] = 0x21
+    rom[16 + 0x0204] = 0x40
+    let m = Machine.power_on(Cart.load(rom)?)
+    m.cpu.nmi_pending = true
+    m.cpu.nmi_defer = true
+    m.step() // BRK runs, clears nmi_defer, must NOT clear nmi_pending
+    assert m.cpu.pc == 0x8100
+    assert m.cpu.nmi_pending
+    m.step() // NMI fires afterward
+    assert m.cpu.pc == 0x8200
+    assert !m.cpu.nmi_pending
+
+    let rom2 = nrom_loop()
+    set_vec(mut rom2, 0x3FFE, 0x00, 0x81)
+    set_vec(mut rom2, 0x3FFA, 0x00, 0x82)
+    let m2 = Machine.power_on(Cart.load(rom2)?)
+    m2.cpu.set_flag(0x04, false)
+    m2.apu.frame_irq = true
+    m2.cpu.nmi_pending = true
+    m2.cpu.nmi_defer = true
+    m2.step() // IRQ runs, must NOT clear nmi_pending
+    assert m2.cpu.pc == 0x8100
+    assert m2.cpu.nmi_pending
+    m2.step() // NMI fires afterward
+    assert m2.cpu.pc == 0x8200
+    assert !m2.cpu.nmi_pending
+}
+
+test "ppu four-screen mirroring palette read open bus and oam attr mask" {
+    // MMC3 ROM with four-screen flag (flags6 = 0x48).
+    let rom = blank_ines(2, 1, 0x48, 0)
+    let m = Machine.power_on(Cart.load(rom)?)
+    assert m.cart.mirror == Mirror.Four
+    assert m.cart.initial_mirror == Mirror.Four
+    assert m.ppu.vram.len() == 4096
+    let addrs: [u16; 4] = [0x2000, 0x2400, 0x2800, 0x2C00]
+    let vals: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    for i in 0u64..4 {
+        m.write(0x2006, (addrs[i] >> 8).to_u8())
+        m.write(0x2006, (addrs[i] & 0xFF).to_u8())
+        m.write(0x2007, vals[i])
+    }
+    // MMC3 $A000 mirroring writes must NOT overwrite Mirror.Four.
+    m.cart.cpu_write(0xA000, 0, 1)
+    assert m.cart.mirror == Mirror.Four
+    m.cart.cpu_write(0xA000, 1, 2)
+    assert m.cart.mirror == Mirror.Four
+    for i in 0u64..4 {
+        m.write(0x2006, (addrs[i] >> 8).to_u8())
+        m.write(0x2006, (addrs[i] & 0xFF).to_u8())
+        let _ = m.read(0x2007)
+        assert m.read(0x2007) == vals[i]
+    }
+
+    // $2007 palette read returns open_bus & 0xC0 in top 2 bits and preserves bus_addr.
+    m.write(0x2006, 0x2F)
+    m.write(0x2006, 0x00)
+    m.write(0x2007, 0xAA)
+    m.write(0x2006, 0x3F)
+    m.write(0x2006, 0x00)
+    m.write(0x2007, 0x15)
+    m.write(0x2006, 0x3F)
+    m.write(0x2006, 0x00)
+    m.ppu.open_bus = 0xC3
+    m.ppu.bus_addr = 0x1234
+    let pal = m.ppu.cpu_read(mut m.cart, 7)
+    assert pal == 0xD5 // (0x15 & 0x3F) | (0xC3 & 0xC0)
+    assert m.ppu.read_buf == 0xAA
+    assert m.ppu.bus_addr == 0x3F00
+
+    // $2004 OAM attribute byte (offset % 4 == 2) masks bits 2..4 (& 0xE3).
+    m.write(0x2003, 0x00)
+    m.write(0x2004, 0xFF) // Y
+    m.write(0x2004, 0xFF) // tile
+    m.write(0x2004, 0xFF) // attr -> masked to 0xE3
+    m.write(0x2004, 0xFF) // X
+    assert m.ppu.oam[0] == 0xFF
+    assert m.ppu.oam[1] == 0xFF
+    assert m.ppu.oam[2] == 0xE3
+    assert m.ppu.oam[3] == 0xFF
+    m.ppu.oam[6] = 0xFF
+    m.write(0x2003, 0x06)
+    assert m.read(0x2004) == 0xE3
+}
+
+test "mcp notifications return empty string and load_rom rolls back cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nes_mcp_reg")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let rom_a = root.clone()
+        rom_a.push("/a.nes")
+        let rom_b = root.clone()
+        rom_b.push("/b.nes")
+        let bad_sav = root.clone()
+        bad_sav.push("/bad.sav")
+        let prof_ok = root.clone()
+        prof_ok.push("/ok.json")
+        let prof_bad = root.clone()
+        prof_bad.push("/bad.json")
+        let prof_missing = root.clone()
+        prof_missing.push("/missing.json")
+        std.sys.Fs.write(rom_a, nrom_loop())?
+        std.sys.Fs.write(rom_b, battery_rom())?
+        std.sys.Fs.write(bad_sav, [1u8, 2u8, 3u8])?
+        std.sys.write_text(prof_ok, "{\"name\":\"gameA\",\"tiles\":{\"41\":\"A\"},\"memory\":{\"score\":{\"addr\":\"0x0010\",\"format\":\"u8\"}}}")?
+        std.sys.write_text(prof_bad, "{not json")?
+
+        let s = Session.new()
+        // JSON-RPC 2.0 notifications omit id and return "".
+        assert s.handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+        assert s.handle("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") == ""
+        assert s.handle("{\"jsonrpc\":\"2.0\",\"method\":\"custom/note\",\"params\":{}}") == ""
+
+        let r1 = s.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_a\",\"profile\":\"$prof_ok\"}}}")
+        assert std.text.contains(r1, "\"isError\":false")
+        let _ = s.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"step\",\"arguments\":{\"frames\":2,\"observe\":\"none\"}}}")
+        s.machine.ram[0x10] = 0x42
+        let slot_i: u64 = 0
+        while slot_i < 10 {
+            let sr = s.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"save_state\",\"arguments\":{\"slot\":$slot_i}}}")
+            assert std.text.contains(sr, "\"isError\":false")
+            slot_i += 1
+        }
+
+        // Failing .sav size leaves previous ROM 100% untouched.
+        let fail_sav = s.handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_b\",\"sram_path\":\"$bad_sav\"}}}")
+        assert std.text.contains(fail_sav, "\"isError\":true")
+        assert s.rom_name == rom_a
+        assert s.machine.ppu.frame == 2
+        assert s.machine.ram[0x10] == 0x42
+        assert s.profile.name == "gameA"
+        assert s.slots[0] is .Some(_)
+
+        // Failing profile JSON leaves previous ROM 100% untouched.
+        let fail_prof = s.handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_a\",\"profile\":\"$prof_bad\"}}}")
+        assert std.text.contains(fail_prof, "\"isError\":true")
+        assert s.rom_name == rom_a
+        assert s.machine.ppu.frame == 2
+        assert s.machine.ram[0x10] == 0x42
+        assert s.profile.name == "gameA"
+        assert s.slots[9] is .Some(_)
+
+        // Missing profile file leaves previous ROM 100% untouched.
+        let fail_miss = s.handle("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_a\",\"profile\":\"$prof_missing\"}}}")
+        assert std.text.contains(fail_miss, "\"isError\":true")
+        assert s.rom_name == rom_a
+        assert s.machine.ppu.frame == 2
+
+        // Switching ROMs clears all 10 slots and resets profile when omitted.
+        let switched = s.handle("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_b\"}}}")
+        assert std.text.contains(switched, "\"isError\":false")
+        assert s.rom_name == rom_b
+        assert s.profile.name == ""
+        assert s.profile.tiles.len() == 0
+        assert s.profile.memory.len() == 0
+        let ci: u64 = 0
+        while ci < 10 {
+            assert s.slots[ci] is .None
+            ci += 1
+        }
+    }
+}
+
+test "mcp handles utf-8 paths and decodes v1 v2 v3 v4 state files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("nes_utf8")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let rom_path = root.clone()
+        rom_path.push("/café_日本.nes")
+        let state_v4 = root.clone()
+        state_v4.push("/状態_v4.bnes")
+        let state_v1 = root.clone()
+        state_v1.push("/状態_v1.bnes")
+        let state_v2 = root.clone()
+        state_v2.push("/状態_v2.bnes")
+        let state_v3 = root.clone()
+        state_v3.push("/状態_v3.bnes")
+        std.sys.Fs.write(rom_path, nrom_loop())?
+        let s = Session.new()
+        let loaded = s.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_path\"}}}")
+        assert std.text.contains(loaded, "\"isError\":false")
+        assert s.rom_name == rom_path
+
+        // Write v1, v2, v3, v4 files.
+        s.machine.ram[7] = 0x11
+        std.sys.Fs.write(state_v1, build_legacy_file(s.machine, 1, 2))?
+        s.machine.ram[7] = 0x22
+        std.sys.Fs.write(state_v2, build_legacy_file(s.machine, 2, 3))?
+        s.machine.ram[7] = 0x33
+        std.sys.Fs.write(state_v3, build_legacy_file(s.machine, 3, 0))?
+        s.machine.ram[7] = 0x44
+        let sv = s.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"save_state_file\",\"arguments\":{\"path\":\"$state_v4\"}}}")
+        assert std.text.contains(sv, "\"isError\":false")
+
+        s.machine.ram[7] = 0
+        assert std.text.contains(s.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state_file\",\"arguments\":{\"path\":\"$state_v1\"}}}"), "\"isError\":false")
+        assert s.machine.ram[7] == 0x11
+        assert s.machine.ppu.tile_fb[0] == 0x42
+        assert std.text.contains(s.handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state_file\",\"arguments\":{\"path\":\"$state_v2\"}}}"), "\"isError\":false")
+        assert s.machine.ram[7] == 0x22
+        assert std.text.contains(s.handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state_file\",\"arguments\":{\"path\":\"$state_v3\"}}}"), "\"isError\":false")
+        assert s.machine.ram[7] == 0x33
+        assert std.text.contains(s.handle("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state_file\",\"arguments\":{\"path\":\"$state_v4\"}}}"), "\"isError\":false")
+        assert s.machine.ram[7] == 0x44
+    }
+}
+
+test "hermetic memfs mcp battery and save state round trip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/mem")?
+        let rom_path = "/mem/game.nes"
+        let sav_path = "/mem/game.sav"
+        let state_path = "/mem/save.bnes"
+        let prof_path = "/mem/game.json"
+        std.sys.Fs.write(rom_path, battery_rom())?
+        std.sys.Fs.write(sav_path, Vec.filled(8192, 0x33u8))?
+        std.sys.write_text(prof_path, "{\"name\":\"memgame\",\"memory\":{\"marker\":{\"addr\":16,\"format\":\"u8\"}}}")?
+        let s = Session.new()
+        let load = s.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"$rom_path\",\"profile\":\"$prof_path\"}}}")
+        assert std.text.contains(load, "\"isError\":false")
+        assert s.machine.cart.prg_ram[0] == 0x33
+        assert s.profile.name == "memgame"
+        s.machine.cart.prg_ram[0] = 0x7E
+        s.machine.cart.prg_ram_dirty = true
+        s.machine.ram[16] = 0x99
+        let saved = s.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"save_state_file\",\"arguments\":{\"path\":\"$state_path\"}}}")
+        assert std.text.contains(saved, "\"isError\":false")
+        let reset = s.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"reset\",\"arguments\":{}}}")
+        assert std.text.contains(reset, "\"isError\":false")
+        let flushed = std.sys.Fs.read(sav_path)?
+        assert flushed[0] == 0x7E
+        assert s.machine.ram[16] == 0
+        let restored = s.handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state_file\",\"arguments\":{\"path\":\"$state_path\"}}}")
+        assert std.text.contains(restored, "\"isError\":false")
+        assert s.machine.ram[16] == 0x99
+    }
+}
+
+test "rom_stem and looks_like_zip handle split utf-8 boundaries" {
+    // "日é" is 5 bytes (E6 97 A5 C3 A9); len() - 4 == 1 lands inside '日'.
+    assert rom_stem("日é") == "日é"
+    assert !looks_like_zip("日é", [])
+    assert rom_stem("日é.NES") == "日é"
+    assert rom_stem("日é.zip") == "日é"
+    assert looks_like_zip("日é.ZIP", [])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("日é", battery_rom())?
+        let s = Session.new()
+        let reply = s.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"日é\"}}}")
+        assert std.text.contains(reply, "\"isError\":false")
+        assert s.resolved_sav_path() == "日é.sav"
+    }
+}
+
+test "mmc3a submapper 4.1 differs from rev b on zero reload" {
+    // Rev B (submapper 0) fires when reloading 0->0 after naturally hitting 0.
+    let rom_b = blank_ines(2, 1, 0x40, 0x08)
+    let cb = Cart.load(rom_b)?
+    assert cb.submapper == 0
+    cb.cpu_write(0xC000, 0, 1)
+    cb.cpu_write(0xC001, 0, 2)
+    cb.cpu_write(0xE001, 0, 3)
+    for _ in 0u8..3 { cb.ppu_a12(0x0000) }
+    cb.ppu_a12(0x1000)
+    assert cb.irq()
+
+    // Rev A (submapper 4.1) does NOT fire when reloading 0->0 from counter==0.
+    let rom_a = blank_ines(2, 1, 0x40, 0x08)
+    rom_a[8] = 0x10
+    let ca = Cart.load(rom_a)?
+    assert ca.submapper == 1
+    ca.cpu_write(0xC000, 0, 1)
+    ca.cpu_write(0xC001, 0, 2)
+    ca.cpu_write(0xE001, 0, 3)
+    for _ in 0u8..3 { ca.ppu_a12(0x0000) }
+    ca.ppu_a12(0x1000)
+    assert !ca.irq()
+    // Save-state round trip preserves rev_a.
+    let ma = Machine.power_on(move ca)
+    let st = ma.save_state_file()
+    assert ma.load_state_file(st)?
+    assert ma.cart.state is .Mmc3 { rev_a: true, .. }
+}
+
+test "mappers 10 11 66 71 and mmc1 surom bank and round trip states" {
+    // Mapper 10 (MMC4): 16 KiB PRG, 4 KiB CHR latch ranges, mirroring.
+    let r10 = blank_ines(4, 2, 0xA0, 0)
+    r10[16 + 16384] = 0x41
+    r10[16 + 3 * 16384] = 0x4F
+    let chr10 = 16 + 4 * 16384
+    r10[chr10] = 0xB0
+    r10[chr10 + 4096] = 0xB1
+    let m10 = Machine.power_on(Cart.load(r10)?)
+    m10.cart.cpu_write(0xA000, 1, 1)
+    m10.cart.cpu_write(0xB000, 1, 2)
+    m10.cart.cpu_write(0xC000, 0, 3)
+    m10.cart.cpu_write(0xF000, 1, 4)
+    assert m10.cart.cpu_read(0x8000) == .Some(0x41)
+    assert m10.cart.cpu_read(0xC000) == .Some(0x4F)
+    assert m10.cart.chr_read(0) == 0xB0
+    let _ = m10.cart.chr_read(0x0FDF)
+    assert m10.cart.chr_read(0) == 0xB1
+    let f10 = m10.save_state_file()
+    assert m10.load_state_file(f10)?
+    assert m10.cart.mirror == Mirror.Horizontal
+
+    // Mapper 11 (Color Dreams): PRG low 2 bits, CHR high 4 bits.
+    let r11 = blank_ines(4, 2, 0xB0, 0)
+    r11[16 + 32768] = 0x55
+    r11[16 + 4 * 16384 + 8192] = 0x66
+    let m11 = Machine.power_on(Cart.load(r11)?)
+    m11.cart.cpu_write(0x8000, 0x11, 1)
+    assert m11.cart.cpu_read(0x8000) == .Some(0x55)
+    assert m11.cart.chr_read(0) == 0x66
+    let f11 = m11.save_state_file()
+    m11.cart.cpu_write(0x8000, 0, 2)
+    assert m11.load_state_file(f11)?
+    assert m11.cart.cpu_read(0x8000) == .Some(0x55)
+
+    // Mapper 66 (GxROM): PRG bits 4..5, CHR bits 0..1.
+    let r66 = blank_ines(4, 2, 0x20, 0x40)
+    r66[16 + 32768] = 0x77
+    r66[16 + 4 * 16384 + 8192] = 0x88
+    let m66 = Machine.power_on(Cart.load(r66)?)
+    m66.cart.cpu_write(0x8000, 0x11, 1)
+    assert m66.cart.cpu_read(0x8000) == .Some(0x77)
+    assert m66.cart.chr_read(0) == 0x88
+    let f66 = m66.save_state_file()
+    m66.cart.cpu_write(0x8000, 0, 2)
+    assert m66.load_state_file(f66)?
+    assert m66.cart.chr_read(0) == 0x88
+
+    // Mapper 71 (Camerica): $C000 PRG bank, $9000 bit 4 mirroring.
+    let r71 = blank_ines(4, 0, 0x70, 0x40)
+    r71[16 + 16384] = 0x91
+    r71[16 + 3 * 16384] = 0x9F
+    let m71 = Machine.power_on(Cart.load(r71)?)
+    m71.cart.cpu_write(0xC000, 1, 1)
+    m71.cart.cpu_write(0x9000, 0x10, 2)
+    assert m71.cart.cpu_read(0x8000) == .Some(0x91)
+    assert m71.cart.cpu_read(0xC000) == .Some(0x9F)
+    assert m71.cart.mirror == Mirror.Single1
+    let f71 = m71.save_state_file()
+    m71.cart.cpu_write(0xC000, 0, 3)
+    assert m71.load_state_file(f71)?
+    assert m71.cart.cpu_read(0x8000) == .Some(0x91)
+
+    // MMC1 SUROM (512 KiB PRG = 32 * 16 KiB): chr0 bit 4 selects outer 256 KiB half.
+    let rsu = blank_ines(32, 0, 0x10, 0)
+    rsu[16 + 15 * 16384] = 0xD0
+    rsu[16 + 16 * 16384] = 0xE0
+    rsu[16 + 31 * 16384] = 0xE1
+    let csu = Cart.load(rsu)?
+    assert csu.cpu_read(0xC000) == .Some(0xD0)
+    // Shift 0x10 into chr0 ($A000).
+    let cyc: u64 = 10
+    for bit in 0u8..5 {
+        let v: u8 = if bit == 4 { 1 } else { 0 }
+        csu.cpu_write(0xA000, v, cyc)
+        cyc += 2
+    }
+    assert csu.cpu_read(0x8000) == .Some(0xE0)
+    assert csu.cpu_read(0xC000) == .Some(0xE1)
+    assert mapper_name(10) == "MMC4"
+    assert mapper_name(71) == "Camerica"
+}
+
+test "mcp add_cheat clear_cheats and debug_state tools" {
+    provide { std.sys.MemFs } {
+        let s = Session.new()
+        let rom = nrom_loop()
+        rom[16] = 0x42
+        std.sys.Fs.write("/c.nes", rom)?
+        let _ = s.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/c.nes\"}}}")
+        let add = s.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"add_cheat\",\"arguments\":{\"code\":\"SXIOPO\"}}}")
+        assert std.text.contains(add, "\"isError\":false")
+        assert std.text.contains(add, "\\\"count\\\":1")
+        let bad = s.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"add_cheat\",\"arguments\":{\"code\":\"BAD\"}}}")
+        assert std.text.contains(bad, "\"isError\":true")
+        let dbg = s.handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"debug_state\",\"arguments\":{}}}")
+        assert std.text.contains(dbg, "\\\"cheats\\\":1")
+        assert std.text.contains(dbg, "\\\"pc\\\":")
+        let listed = s.handle("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_cheats\",\"arguments\":{}}}")
+        assert std.text.contains(listed, "\\\"count\\\":1")
+        assert std.text.contains(listed, "\\\"addr\\\":37337")
+        let mixed = s.handle("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"play_sequence\",\"arguments\":{\"steps\":[{\"frames\":2,\"buttons\":\"right+a\",\"player\":2}],\"observe\":\"none\"}}}")
+        assert std.text.contains(mixed, "\"isError\":false")
+        assert s.machine.pad2.buttons == 0
+        let bad_player = s.handle("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"play_sequence\",\"arguments\":{\"steps\":[{\"frames\":1,\"player\":3}],\"observe\":\"none\"}}}")
+        assert std.text.contains(bad_player, "\"isError\":true")
+        let clr = s.handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"clear_cheats\",\"arguments\":{}}}")
+        assert std.text.contains(clr, "\\\"count\\\":0")
+        assert s.machine.cart.cheats.is_empty()
+    }
+}

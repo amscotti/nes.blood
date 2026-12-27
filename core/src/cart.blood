@@ -1,0 +1,907 @@
+namespace nes
+
+@derive(Copy, Eq)
+pub enum Mirror {
+    Horizontal
+    Vertical
+    Single0
+    Single1
+    Four
+}
+
+@derive(Copy)
+pub enum MapperState {
+    Nrom
+    Mmc1 {
+        shift: u8
+        count: u8
+        ctrl: u8
+        chr0: u8
+        chr1: u8
+        prg: u8
+        wrote: bool
+        last_cycle: u64
+    }
+    Uxrom { bank: u8 }
+    Cnrom { bank: u8 }
+    Mmc3 {
+        bank_select: u8
+        regs: [u8; 8]
+        irq_latch: u8
+        irq_counter: u8
+        irq_reload: bool
+        irq_enable: bool
+        irq_pending: bool
+        a12: bool
+        a12_low_cycles: u8
+        rev_a: bool
+    }
+    Axrom { bank: u8 }
+    Mmc2 {
+        prg: u8
+        chr0_fd: u8
+        chr0_fe: u8
+        chr1_fd: u8
+        chr1_fe: u8
+        latch0: u8
+        latch1: u8
+    }
+    Mmc4 {
+        prg: u8
+        chr0_fd: u8
+        chr0_fe: u8
+        chr1_fd: u8
+        chr1_fe: u8
+        latch0: u8
+        latch1: u8
+    }
+    ColorDreams {
+        prg: u8
+        chr: u8
+    }
+    Gxrom {
+        prg: u8
+        chr: u8
+    }
+    Camerica {
+        bank: u8
+    }
+}
+
+pub fn mapper_name(mapper: u16) -> str {
+    match mapper {
+        0 => "NROM",
+        1 => "MMC1",
+        2 => "UxROM",
+        3 => "CNROM",
+        4 => "MMC3",
+        7 => "AxROM",
+        9 => "MMC2",
+        10 => "MMC4",
+        11 => "Color Dreams",
+        66 => "GxROM",
+        71 => "Camerica",
+        _ => "Unknown",
+    }
+}
+
+pub fn MapperState.default_for(mapper: u16) -> MapperState {
+    MapperState.default_for_sub(mapper, 0)
+}
+
+pub fn MapperState.default_for_sub(mapper: u16, submapper: u8) -> MapperState {
+    match mapper {
+        1 => .Mmc1 {
+            shift: 0x10,
+            count: 0,
+            ctrl: 0x0C,
+            chr0: 0,
+            chr1: 0,
+            prg: 0,
+            wrote: false,
+            last_cycle: 0,
+        },
+        2 => .Uxrom { bank: 0 },
+        3 => .Cnrom { bank: 0 },
+        4 => .Mmc3 {
+            bank_select: 0,
+            regs: [0, 0, 0, 0, 0, 0, 0, 0],
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_reload: false,
+            irq_enable: false,
+            irq_pending: false,
+            a12: false,
+            a12_low_cycles: 0,
+            rev_a: submapper == 1,
+        },
+        7 => .Axrom { bank: 0 },
+        9 => .Mmc2 {
+            prg: 0,
+            chr0_fd: 0,
+            chr0_fe: 0,
+            chr1_fd: 0,
+            chr1_fe: 0,
+            latch0: 0xFE,
+            latch1: 0xFE,
+        },
+        10 => .Mmc4 {
+            prg: 0,
+            chr0_fd: 0,
+            chr0_fe: 0,
+            chr1_fd: 0,
+            chr1_fe: 0,
+            latch0: 0xFE,
+            latch1: 0xFE,
+        },
+        11 => .ColorDreams { prg: 0, chr: 0 },
+        66 => .Gxrom { prg: 0, chr: 0 },
+        71 => .Camerica { bank: 0 },
+        _ => .Nrom,
+    }
+}
+
+pub struct Cart {
+    pub prg: Vec<u8>
+    pub chr: Vec<u8>
+    pub prg_ram: Vec<u8>
+    pub prg_mask: u64
+    pub chr_mask: u64
+    pub prg_ram_mask: u64
+    pub prg_banks_32k: u64
+    pub prg_banks_16k: u64
+    pub prg_banks_8k: u64
+    pub prg_banks_32k_mask: u64
+    pub prg_banks_16k_mask: u64
+    pub prg_banks_8k_mask: u64
+    pub chr_banks_8k: u64
+    pub chr_banks_4k: u64
+    pub chr_banks_1k: u64
+    pub chr_banks_8k_mask: u64
+    pub chr_banks_4k_mask: u64
+    pub chr_banks_1k_mask: u64
+    pub chr_ram: bool
+    pub mapper: u16
+    pub submapper: u8
+    pub mirror: Mirror
+    pub initial_mirror: Mirror
+    pub battery: bool
+    pub prg_ram_enable: bool
+    pub prg_ram_write: bool
+    pub prg_ram_dirty: bool
+    pub rom_crc: u32
+    pub state: MapperState
+    pub cheats: Vec<Cheat>
+}
+
+pub struct CartError {
+    pub message: str
+}
+
+priv fn cart_err(move message: str) -> CartError {
+    CartError { message }
+}
+
+priv fn cart_zeros(n: u64) -> Vec<u8> {
+    let z: u8 = 0
+    Vec.filled(n, z)
+}
+
+priv fn nes2_ram_bytes(shift: u8) -> u64 {
+    if shift == 0 {
+        0
+    } else {
+        64 << shift.to_u64()
+    }
+}
+
+priv fn pow2_mask(n: u64) -> u64 {
+    if n != 0 && (n & (n - 1)) == 0 {
+        n - 1
+    } else {
+        0
+    }
+}
+
+priv fn wrap_idx(i: u64, len: u64, mask: u64) -> u64 {
+    if mask != 0 {
+        i & mask
+    } else if len <= 1 {
+        0
+    } else {
+        i % len
+    }
+}
+
+priv fn cart_init_sizes(mut cart: Cart) {
+    let prg_len = cart.prg.len()
+    let chr_len = cart.chr.len()
+    let ram_len = cart.prg_ram.len()
+    cart.prg_mask = pow2_mask(prg_len)
+    cart.chr_mask = pow2_mask(chr_len)
+    cart.prg_ram_mask = pow2_mask(ram_len)
+    cart.prg_banks_32k = prg_len >> 15
+    cart.prg_banks_16k = prg_len >> 14
+    cart.prg_banks_8k = prg_len >> 13
+    cart.prg_banks_32k_mask = pow2_mask(cart.prg_banks_32k)
+    cart.prg_banks_16k_mask = pow2_mask(cart.prg_banks_16k)
+    cart.prg_banks_8k_mask = pow2_mask(cart.prg_banks_8k)
+    cart.chr_banks_8k = chr_len >> 13
+    cart.chr_banks_4k = chr_len >> 12
+    cart.chr_banks_1k = chr_len >> 10
+    cart.chr_banks_8k_mask = pow2_mask(cart.chr_banks_8k)
+    cart.chr_banks_4k_mask = pow2_mask(cart.chr_banks_4k)
+    cart.chr_banks_1k_mask = pow2_mask(cart.chr_banks_1k)
+}
+
+pub fn Cart.empty() -> Cart {
+    let cart = Cart {
+        prg: cart_zeros(32768),
+        chr: cart_zeros(8192),
+        prg_ram: cart_zeros(8192),
+        prg_mask: 0,
+        chr_mask: 0,
+        prg_ram_mask: 0,
+        prg_banks_32k: 0,
+        prg_banks_16k: 0,
+        prg_banks_8k: 0,
+        prg_banks_32k_mask: 0,
+        prg_banks_16k_mask: 0,
+        prg_banks_8k_mask: 0,
+        chr_banks_8k: 0,
+        chr_banks_4k: 0,
+        chr_banks_1k: 0,
+        chr_banks_8k_mask: 0,
+        chr_banks_4k_mask: 0,
+        chr_banks_1k_mask: 0,
+        chr_ram: true,
+        mapper: 0,
+        submapper: 0,
+        mirror: .Horizontal,
+        initial_mirror: .Horizontal,
+        battery: false,
+        prg_ram_enable: true,
+        prg_ram_write: true,
+        prg_ram_dirty: false,
+        rom_crc: 0,
+        state: .Nrom,
+        cheats: [],
+    }
+    cart_init_sizes(mut cart)
+    cart
+}
+
+pub fn Cart.load(bytes: [u8]) -> Cart fails { CartError } {
+    if bytes.len() < 16 {
+        fail cart_err("ROM is too small to hold an iNES header")
+    }
+    if bytes[0] != 'N' || bytes[1] != 'E' || bytes[2] != 'S' || bytes[3] != 0x1A {
+        fail cart_err("file is not an iNES or NES 2.0 ROM")
+    }
+    let flags6 = bytes[6]
+    let flags7 = bytes[7]
+    let nes2 = (flags7 & 0x0C) == 0x08
+    let mapper_lo = (flags6 >> 4).to_u16() | ((flags7 & 0xF0).to_u16())
+    let mapper = if nes2 {
+        mapper_lo | (((bytes[8] & 0x0F).to_u16()) << 8)
+    } else {
+        mapper_lo
+    }
+    let submapper = if nes2 { (bytes[8] >> 4) & 0x0F } else { 0 }
+    if mapper != 0 && mapper != 1 && mapper != 2 && mapper != 3 && mapper != 4 && mapper != 7 && mapper != 9 && mapper != 10 && mapper != 11 && mapper != 66 && mapper != 71 {
+        fail cart_err("unsupported mapper")
+    }
+    let trainer = (flags6 & 0x04) != 0
+    let off: u64 = 16
+    if trainer {
+        off += 512
+    }
+    let prg_units = if nes2 {
+        let lo = bytes[4].to_u64()
+        let hi = (bytes[9] & 0x0F).to_u64()
+        if hi == 0x0F {
+            fail cart_err("exponent PRG size is not supported")
+        }
+        lo | (hi << 8)
+    } else {
+        bytes[4].to_u64()
+    }
+    let chr_units = if nes2 {
+        let lo = bytes[5].to_u64()
+        let hi = ((bytes[9] >> 4) & 0x0F).to_u64()
+        if hi == 0x0F {
+            fail cart_err("exponent CHR size is not supported")
+        }
+        lo | (hi << 8)
+    } else {
+        bytes[5].to_u64()
+    }
+    if prg_units == 0 {
+        fail cart_err("ROM has no PRG data")
+    }
+    let prg_size = prg_units * 16384
+    let chr_size = chr_units * 8192
+    if off + prg_size + chr_size > bytes.len() {
+        fail cart_err("ROM is truncated")
+    }
+    let prg = bytes[off..off + prg_size].to_vec()
+    off += prg_size
+    let chr_ram = chr_size == 0
+    let chr = if chr_ram {
+        cart_zeros(8192)
+    } else {
+        bytes[off..off + chr_size].to_vec()
+    }
+    let battery = (flags6 & 0x02) != 0
+    let ram_size = if nes2 {
+        let vol = nes2_ram_bytes(bytes[10] & 0x0F)
+        let nv = nes2_ram_bytes(bytes[10] >> 4)
+        let total = vol + nv
+        if total > 0 {
+            total
+        } else {
+            8192
+        }
+    } else {
+        8192
+    }
+    let four = (flags6 & 0x08) != 0
+    let mirror = if mapper == 7 {
+        Mirror.Single0
+    } else if four {
+        Mirror.Four
+    } else if (flags6 & 0x01) != 0 {
+        Mirror.Vertical
+    } else {
+        Mirror.Horizontal
+    }
+    let cart = Cart.empty()
+    cart.prg = prg
+    cart.chr = chr
+    cart.chr_ram = chr_ram
+    cart.mapper = mapper
+    cart.submapper = submapper
+    cart.mirror = mirror
+    cart.initial_mirror = mirror
+    cart.battery = battery
+    cart.prg_ram = cart_zeros(ram_size)
+    cart.prg_ram_dirty = false
+    cart.rom_crc = std.hash.crc32(bytes)
+    cart.prg_ram_enable = true
+    cart.prg_ram_write = true
+    cart.state = MapperState.default_for_sub(mapper, submapper)
+    cart_init_sizes(mut cart)
+    cart
+}
+
+@overflow(wrap)
+pub fn Cart.cpu_read(cart: Cart, addr: u16) -> Option<u8> {
+    if addr < 0x6000 {
+        return .None
+    }
+    if addr < 0x8000 {
+        if !cart.prg_ram_enable || cart.prg_ram.is_empty() {
+            return .None
+        }
+        let i = wrap_idx((addr - 0x6000).to_u64(), cart.prg_ram.len(), cart.prg_ram_mask)
+        return .Some(cart.prg_ram[i])
+    }
+    let a = addr
+    let base: Option<u8> = match cart.state {
+        .Nrom | .Cnrom { .. } => {
+            let off = if cart.prg.len() <= 16384 {
+                (a & 0x3FFF).to_u64()
+            } else {
+                (a & 0x7FFF).to_u64()
+            }
+            .Some(cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)])
+        }
+        .Mmc1 { ctrl, chr0, prg, .. } => .Some(mmc1_prg_read(cart, ctrl, chr0, prg, a)),
+        .Uxrom { bank } => .Some(uxrom_prg_read(cart, bank, a)),
+        .Mmc3 { bank_select, regs, .. } => .Some(mmc3_prg_read(cart, bank_select, regs, a)),
+        .Axrom { bank } => .Some(axrom_prg_read(cart, bank, a)),
+        .Mmc2 { prg, .. } => .Some(mmc2_prg_read(cart, prg, a)),
+        .Mmc4 { prg, .. } => .Some(uxrom_prg_read(cart, prg, a)),
+        .ColorDreams { prg, .. } => .Some(axrom_prg_read(cart, prg, a)),
+        .Gxrom { prg, .. } => .Some(axrom_prg_read(cart, prg, a)),
+        .Camerica { bank } => .Some(uxrom_prg_read(cart, bank, a)),
+    }
+    if !cart.cheats.is_empty() {
+        if base is .Some(orig) {
+            for c in cart.cheats {
+                if c.addr == a {
+                    match c.compare {
+                        .None => return .Some(c.value),
+                        .Some(want) => if orig == want { return .Some(c.value) },
+                    }
+                }
+            }
+        }
+    }
+    base
+}
+
+@overflow(wrap)
+priv fn mmc1_prg_read(cart: Cart, ctrl: u8, chr0: u8, prg: u8, addr: u16) -> u8 {
+    let mode = (ctrl >> 2) & 3
+    let banks = cart.prg_banks_16k
+    let surom = cart.prg.len() > 262144
+    let outer: u64 = if surom { (chr0 & 0x10).to_u64() } else { 0 }
+    let bank = (prg & 0x0F).to_u64()
+    let last = if banks == 0 { 0 } else if surom { outer | 15 } else { banks - 1 }
+    if mode <= 1 {
+        let b = wrap_idx(outer | (bank & 0x0E), banks, cart.prg_banks_16k_mask)
+        let off = (b << 14) | (addr & 0x7FFF).to_u64()
+        cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+    } else if mode == 2 {
+        if addr < 0xC000 {
+            let b = wrap_idx(outer, banks, cart.prg_banks_16k_mask)
+            let off = (b << 14) | (addr & 0x3FFF).to_u64()
+            cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+        } else {
+            let b = wrap_idx(outer | bank, banks, cart.prg_banks_16k_mask)
+            let off = (b << 14) | (addr & 0x3FFF).to_u64()
+            cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+        }
+    } else {
+        if addr < 0xC000 {
+            let b = wrap_idx(outer | bank, banks, cart.prg_banks_16k_mask)
+            let off = (b << 14) | (addr & 0x3FFF).to_u64()
+            cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+        } else {
+            let b = wrap_idx(last, banks, cart.prg_banks_16k_mask)
+            let off = (b << 14) | (addr & 0x3FFF).to_u64()
+            cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn uxrom_prg_read(cart: Cart, bank: u8, addr: u16) -> u8 {
+    let banks = cart.prg_banks_16k
+    let last = if banks == 0 { 0 } else { banks - 1 }
+    if addr < 0xC000 {
+        let b = wrap_idx(bank.to_u64(), banks, cart.prg_banks_16k_mask)
+        let off = (b << 14) | (addr & 0x3FFF).to_u64()
+        cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+    } else {
+        let off = (last << 14) | (addr & 0x3FFF).to_u64()
+        cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+    }
+}
+
+@overflow(wrap)
+priv fn mmc3_prg_bank(cart: Cart, bank_select: u8, regs: [u8; 8], slot: u8) -> u64 {
+    let banks = cart.prg_banks_8k
+    if banks == 0 {
+        return 0
+    }
+    let last = banks - 1
+    let second_last = if banks >= 2 { banks - 2 } else { 0 }
+    let mode = (bank_select >> 6) & 1
+    let r6 = (regs[6] & 0x3F).to_u64()
+    let r7 = (regs[7] & 0x3F).to_u64()
+    let raw = if slot == 0 {
+        if mode == 0 { r6 } else { second_last }
+    } else if slot == 1 {
+        r7
+    } else if slot == 2 {
+        if mode == 0 { second_last } else { r6 }
+    } else {
+        last
+    }
+    wrap_idx(raw, banks, cart.prg_banks_8k_mask)
+}
+
+@overflow(wrap)
+priv fn mmc3_prg_read(cart: Cart, bank_select: u8, regs: [u8; 8], addr: u16) -> u8 {
+    let slot = ((addr - 0x8000) >> 13).to_u8()
+    let bank = mmc3_prg_bank(cart, bank_select, regs, slot)
+    let off = (bank << 13) | (addr & 0x1FFF).to_u64()
+    cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+}
+
+@overflow(wrap)
+pub fn Cart.cpu_write(mut cart: Cart, addr: u16, value: u8, cycle: u64) {
+    if addr >= 0x6000 && addr < 0x8000 {
+        if cart.prg_ram_enable && cart.prg_ram_write && !cart.prg_ram.is_empty() {
+            let i = wrap_idx((addr - 0x6000).to_u64(), cart.prg_ram.len(), cart.prg_ram_mask)
+            if cart.prg_ram[i] != value {
+                cart.prg_ram[i] = value
+                if cart.battery {
+                    cart.prg_ram_dirty = true
+                }
+            }
+        }
+        return
+    }
+    if addr < 0x8000 {
+        return
+    }
+    match cart.state {
+        .Mmc1 { .. } => mmc1_write(mut cart, addr, value, cycle),
+        .Uxrom { .. } => { cart.state = .Uxrom { bank: value } }
+        .Cnrom { .. } => { cart.state = .Cnrom { bank: value } }
+        .Mmc3 { .. } => mmc3_write(mut cart, addr, value),
+        .Axrom { .. } => {
+            cart.state = .Axrom { bank: value & 7 }
+            cart.mirror = if (value & 0x10) != 0 { Mirror.Single1 } else { Mirror.Single0 }
+        }
+        .Mmc2 { .. } => mmc2_write(mut cart, addr, value),
+        .Mmc4 { .. } => mmc4_write(mut cart, addr, value),
+        .ColorDreams { .. } => {
+            cart.state = .ColorDreams { prg: value & 0x03, chr: (value >> 4) & 0x0F }
+        }
+        .Gxrom { .. } => {
+            cart.state = .Gxrom { prg: (value >> 4) & 0x03, chr: value & 0x03 }
+        }
+        .Camerica { .. } => {
+            if addr >= 0xC000 {
+                cart.state = .Camerica { bank: value }
+            } else if addr >= 0x9000 && addr < 0xA000 {
+                cart.mirror = if (value & 0x10) != 0 { Mirror.Single1 } else { Mirror.Single0 }
+            }
+        }
+        .Nrom => (),
+    }
+}
+
+@overflow(wrap)
+priv fn mmc1_write(mut cart: Cart, addr: u16, value: u8, cycle: u64) {
+    match cart.state {
+        .Mmc1 { shift: s0, count: c0, ctrl: ct0, chr0: ch0, chr1: ch1, prg: p0, wrote: w0, last_cycle: lc0 } => {
+            let shift = s0
+            let count = c0
+            let ctrl = ct0
+            let chr0 = ch0
+            let chr1 = ch1
+            let prg = p0
+            // A second write on the next CPU cycle is ignored, except a bit-7 reset.
+            // RMW instructions such as INC rely on that ignore.
+            let consecutive = w0 && cycle == lc0 + 1
+            let wrote = true
+            let last_cycle = cycle
+            if consecutive && (value & 0x80) == 0 {
+                cart.state = .Mmc1 { shift, count, ctrl, chr0, chr1, prg, wrote, last_cycle }
+                return
+            }
+            if (value & 0x80) != 0 {
+                shift = 0x10
+                count = 0
+                ctrl |= 0x0C
+                cart.state = .Mmc1 { shift, count, ctrl, chr0, chr1, prg, wrote, last_cycle }
+                return
+            }
+            shift = (shift >> 1) | ((value & 1) << 4)
+            count += 1
+            if count < 5 {
+                cart.state = .Mmc1 { shift, count, ctrl, chr0, chr1, prg, wrote, last_cycle }
+                return
+            }
+            let data = shift
+            shift = 0x10
+            count = 0
+            let reg = (addr >> 13) & 3
+            if reg == 0 {
+                ctrl = data
+                cart.mirror = match data & 3 {
+                    0 => Mirror.Single0,
+                    1 => Mirror.Single1,
+                    2 => Mirror.Vertical,
+                    _ => Mirror.Horizontal,
+                }
+            } else if reg == 1 {
+                chr0 = data
+            } else if reg == 2 {
+                chr1 = data
+            } else {
+                prg = data
+                cart.prg_ram_enable = (data & 0x10) == 0
+            }
+            cart.state = .Mmc1 { shift, count, ctrl, chr0, chr1, prg, wrote, last_cycle }
+        }
+        _ => (),
+    }
+}
+
+priv fn mmc3_write(mut cart: Cart, addr: u16, value: u8) {
+    match cart.state {
+        .Mmc3 { bank_select: bs0, regs: rs0, irq_latch: il0, irq_counter: ic0, irq_reload: ir0, irq_enable: ie0, irq_pending: ip0, a12, a12_low_cycles, rev_a } => {
+            let bank_select = bs0
+            let regs = rs0
+            let irq_latch = il0
+            let irq_counter = ic0
+            let irq_reload = ir0
+            let irq_enable = ie0
+            let irq_pending = ip0
+            let even = (addr & 1) == 0
+            if addr < 0xA000 {
+                if even {
+                    bank_select = value
+                } else {
+                    let r = bank_select & 7
+                    regs[r.to_u64()] = value
+                }
+            } else if addr < 0xC000 {
+                if even {
+                    if cart.initial_mirror != .Four {
+                        cart.mirror = if (value & 1) != 0 { Mirror.Horizontal } else { Mirror.Vertical }
+                    }
+                } else {
+                    cart.prg_ram_enable = (value & 0x80) != 0
+                    cart.prg_ram_write = (value & 0x40) == 0
+                }
+            } else if addr < 0xE000 {
+                if even {
+                    irq_latch = value
+                } else {
+                    irq_counter = 0
+                    irq_reload = true
+                }
+            } else {
+                if even {
+                    irq_enable = false
+                    irq_pending = false
+                } else {
+                    irq_enable = true
+                }
+            }
+            cart.state = .Mmc3 { bank_select, regs, irq_latch, irq_counter, irq_reload, irq_enable, irq_pending, a12, a12_low_cycles, rev_a }
+        }
+        _ => (),
+    }
+}
+
+@overflow(wrap)
+priv fn chr_index(cart: Cart, addr: u16) -> u64 {
+    let a = addr & 0x1FFF
+    match cart.state {
+        .Mmc1 { ctrl, chr0, chr1, .. } => {
+            let mode = (ctrl >> 4) & 1
+            if mode == 0 {
+                let bank = (chr0 & 0x1E).to_u64()
+                wrap_idx((bank << 12) | a.to_u64(), cart.chr.len(), cart.chr_mask)
+            } else if a < 0x1000 {
+                let bank = (chr0 & 0x1F).to_u64()
+                wrap_idx((bank << 12) | a.to_u64(), cart.chr.len(), cart.chr_mask)
+            } else {
+                let bank = (chr1 & 0x1F).to_u64()
+                wrap_idx((bank << 12) | (a - 0x1000).to_u64(), cart.chr.len(), cart.chr_mask)
+            }
+        }
+        .Cnrom { bank } => {
+            let b = wrap_idx(bank.to_u64(), cart.chr_banks_8k, cart.chr_banks_8k_mask)
+            wrap_idx((b << 13) | a.to_u64(), cart.chr.len(), cart.chr_mask)
+        }
+        .Mmc3 { bank_select, regs, .. } => mmc3_chr_index(cart, bank_select, regs, a),
+        .Mmc2 { chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1, .. } => {
+            mmc2_chr_index(cart, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1, a)
+        }
+        .Mmc4 { chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1, .. } => {
+            mmc2_chr_index(cart, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1, a)
+        }
+        .ColorDreams { chr, .. } => {
+            let b = wrap_idx(chr.to_u64(), cart.chr_banks_8k, cart.chr_banks_8k_mask)
+            wrap_idx((b << 13) | a.to_u64(), cart.chr.len(), cart.chr_mask)
+        }
+        .Gxrom { chr, .. } => {
+            let b = wrap_idx(chr.to_u64(), cart.chr_banks_8k, cart.chr_banks_8k_mask)
+            wrap_idx((b << 13) | a.to_u64(), cart.chr.len(), cart.chr_mask)
+        }
+        _ => wrap_idx(a.to_u64(), cart.chr.len(), cart.chr_mask),
+    }
+}
+
+@overflow(wrap)
+priv fn mmc3_chr_index(cart: Cart, bank_select: u8, regs: [u8; 8], addr: u16) -> u64 {
+    let invert = (bank_select & 0x80) != 0
+    let a = if invert { addr ^ 0x1000 } else { addr }
+    let banks = cart.chr_banks_1k
+    let pick = if a < 0x0800 {
+        let base = regs[0] & 0xFE
+        base.to_u64() + (a >> 10).to_u64()
+    } else if a < 0x1000 {
+        let base = regs[1] & 0xFE
+        base.to_u64() + ((a - 0x0800) >> 10).to_u64()
+    } else {
+        let slot = ((a - 0x1000) >> 10).to_u8()
+        regs[(2 + slot).to_u64()].to_u64()
+    }
+    let bank = wrap_idx(pick, banks, cart.chr_banks_1k_mask)
+    wrap_idx((bank << 10) | (a & 0x03FF).to_u64(), cart.chr.len(), cart.chr_mask)
+}
+
+pub fn Cart.chr_read(mut cart: Cart, addr: u16) -> u8 {
+    let v = cart.chr[chr_index(cart, addr)]
+    mmc2_latch(mut cart, addr)
+    v
+}
+
+pub fn Cart.chr_write(mut cart: Cart, addr: u16, value: u8) {
+    if cart.chr_ram {
+        let i = chr_index(cart, addr)
+        cart.chr[i] = value
+    }
+}
+
+@overflow(wrap)
+pub fn Cart.ppu_a12(mut cart: Cart, addr: u16) {
+    match cart.state {
+        .Mmc3 { bank_select, regs, irq_latch, irq_counter: ic0, irq_reload: ir0, irq_enable, irq_pending: ip0, a12: prev_a12, a12_low_cycles: al0, rev_a } => {
+            let irq_counter = ic0
+            let irq_reload = ir0
+            let irq_pending = ip0
+            let a12_low_cycles = al0
+            let a12 = (addr & 0x1000) != 0
+            if a12 && !prev_a12 && a12_low_cycles >= 3 {
+                let prev_counter = irq_counter
+                let reloaded = irq_counter == 0 || irq_reload
+                if reloaded {
+                    irq_counter = irq_latch
+                    irq_reload = false
+                } else {
+                    irq_counter -= 1
+                }
+                let trigger = if rev_a {
+                    irq_counter == 0 && (!reloaded || (ir0 && prev_counter != 0))
+                } else {
+                    irq_counter == 0
+                }
+                if trigger && irq_enable {
+                    irq_pending = true
+                }
+            }
+            if a12 {
+                a12_low_cycles = 0
+            } else if a12_low_cycles < 255 {
+                a12_low_cycles += 1
+            }
+            cart.state = .Mmc3 { bank_select, regs, irq_latch, irq_counter, irq_reload, irq_enable, irq_pending, a12, a12_low_cycles, rev_a }
+        }
+        _ => (),
+    }
+}
+
+@overflow(wrap)
+priv fn axrom_prg_read(cart: Cart, bank: u8, addr: u16) -> u8 {
+    let b = wrap_idx(bank.to_u64(), cart.prg_banks_32k, cart.prg_banks_32k_mask)
+    let off = (b << 15) | (addr & 0x7FFF).to_u64()
+    cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+}
+
+@overflow(wrap)
+priv fn mmc2_prg_read(cart: Cart, prg: u8, addr: u16) -> u8 {
+    let banks = cart.prg_banks_8k
+    let last = if banks == 0 { 0 } else { banks - 1 }
+    let slot = ((addr - 0x8000) >> 13).to_u64()
+    let bank = if slot == 0 {
+        prg.to_u64()
+    } else {
+        last - (3 - slot)
+    }
+    let pick = wrap_idx(bank, banks, cart.prg_banks_8k_mask)
+    let off = (pick << 13) | (addr & 0x1FFF).to_u64()
+    cart.prg[wrap_idx(off, cart.prg.len(), cart.prg_mask)]
+}
+
+priv fn mmc2_write(mut cart: Cart, addr: u16, value: u8) {
+    if addr < 0xA000 {
+        return
+    }
+    match cart.state {
+        .Mmc2 { prg: p0, chr0_fd: c0d, chr0_fe: c0e, chr1_fd: c1d, chr1_fe: c1e, latch0, latch1 } => {
+            let prg = p0
+            let chr0_fd = c0d
+            let chr0_fe = c0e
+            let chr1_fd = c1d
+            let chr1_fe = c1e
+            if addr < 0xB000 {
+                prg = value & 0x0F
+            } else if addr < 0xC000 {
+                chr0_fd = value & 0x1F
+            } else if addr < 0xD000 {
+                chr0_fe = value & 0x1F
+            } else if addr < 0xE000 {
+                chr1_fd = value & 0x1F
+            } else if addr < 0xF000 {
+                chr1_fe = value & 0x1F
+            } else {
+                cart.mirror = if (value & 1) != 0 { Mirror.Horizontal } else { Mirror.Vertical }
+            }
+            cart.state = .Mmc2 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 }
+        }
+        _ => (),
+    }
+}
+
+@overflow(wrap)
+priv fn mmc2_chr_index(cart: Cart, chr0_fd: u8, chr0_fe: u8, chr1_fd: u8, chr1_fe: u8, latch0: u8, latch1: u8, addr: u16) -> u64 {
+    let a = addr & 0x1FFF
+    let bank = if a < 0x1000 {
+        if latch0 == 0xFD { chr0_fd } else { chr0_fe }
+    } else if latch1 == 0xFD {
+        chr1_fd
+    } else {
+        chr1_fe
+    }
+    let pick = wrap_idx(bank.to_u64(), cart.chr_banks_4k, cart.chr_banks_4k_mask)
+    let off = if a < 0x1000 { a.to_u64() } else { (a - 0x1000).to_u64() }
+    wrap_idx((pick << 12) | off, cart.chr.len(), cart.chr_mask)
+}
+
+priv fn mmc4_write(mut cart: Cart, addr: u16, value: u8) {
+    if addr < 0xA000 {
+        return
+    }
+    match cart.state {
+        .Mmc4 { prg: p0, chr0_fd: c0d, chr0_fe: c0e, chr1_fd: c1d, chr1_fe: c1e, latch0, latch1 } => {
+            let prg = p0
+            let chr0_fd = c0d
+            let chr0_fe = c0e
+            let chr1_fd = c1d
+            let chr1_fe = c1e
+            if addr < 0xB000 {
+                prg = value & 0x0F
+            } else if addr < 0xC000 {
+                chr0_fd = value & 0x1F
+            } else if addr < 0xD000 {
+                chr0_fe = value & 0x1F
+            } else if addr < 0xE000 {
+                chr1_fd = value & 0x1F
+            } else if addr < 0xF000 {
+                chr1_fe = value & 0x1F
+            } else {
+                cart.mirror = if (value & 1) != 0 { Mirror.Horizontal } else { Mirror.Vertical }
+            }
+            cart.state = .Mmc4 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 }
+        }
+        _ => (),
+    }
+}
+
+priv fn mmc2_latch(mut cart: Cart, addr: u16) {
+    match cart.state {
+        .Mmc2 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0: l0, latch1: l1 } => {
+            let latch0 = l0
+            let latch1 = l1
+            let a = addr & 0x1FFF
+            if a == 0x0FD8 {
+                latch0 = 0xFD
+            } else if a == 0x0FE8 {
+                latch0 = 0xFE
+            } else if a >= 0x1FD8 && a <= 0x1FDF {
+                latch1 = 0xFD
+            } else if a >= 0x1FE8 && a <= 0x1FEF {
+                latch1 = 0xFE
+            } else {
+                return
+            }
+            cart.state = .Mmc2 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 }
+        }
+        .Mmc4 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0: l0, latch1: l1 } => {
+            let latch0 = l0
+            let latch1 = l1
+            let a = addr & 0x1FFF
+            if a >= 0x0FD8 && a <= 0x0FDF {
+                latch0 = 0xFD
+            } else if a >= 0x0FE8 && a <= 0x0FEF {
+                latch0 = 0xFE
+            } else if a >= 0x1FD8 && a <= 0x1FDF {
+                latch1 = 0xFD
+            } else if a >= 0x1FE8 && a <= 0x1FEF {
+                latch1 = 0xFE
+            } else {
+                return
+            }
+            cart.state = .Mmc4 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 }
+        }
+        _ => (),
+    }
+}
+
+pub fn Cart.irq(cart: Cart) -> bool {
+    match cart.state {
+        .Mmc3 { irq_pending, .. } => irq_pending,
+        _ => false,
+    }
+}

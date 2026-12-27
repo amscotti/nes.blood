@@ -1,0 +1,693 @@
+namespace nes
+
+const C: u8 = 0x01
+const Z: u8 = 0x02
+const I: u8 = 0x04
+const D: u8 = 0x08
+const B: u8 = 0x10
+const U: u8 = 0x20
+const V: u8 = 0x40
+const N: u8 = 0x80
+
+@overflow(wrap)
+priv fn fetch(mut m: Machine) -> u8 {
+    let v = m.read(m.cpu.pc)
+    m.cpu.pc += 1
+    v
+}
+
+@overflow(wrap)
+priv fn fetch16(mut m: Machine) -> u16 {
+    let lo = fetch(mut m)
+    let hi = fetch(mut m)
+    lo.to_u16() | (hi.to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn push(mut m: Machine, v: u8) {
+    m.write(0x0100 | m.cpu.sp.to_u16(), v)
+    m.cpu.sp -= 1
+}
+
+@overflow(wrap)
+priv fn pull(mut m: Machine) -> u8 {
+    m.cpu.sp += 1
+    m.read(0x0100 | m.cpu.sp.to_u16())
+}
+
+priv fn zp(mut m: Machine) -> u16 {
+    fetch(mut m).to_u16()
+}
+
+@overflow(wrap)
+priv fn zpx(mut m: Machine) -> u16 {
+    let base = fetch(mut m)
+    let _ = m.read(base.to_u16())
+    (base + m.cpu.x).to_u16()
+}
+
+@overflow(wrap)
+priv fn zpy(mut m: Machine) -> u16 {
+    let base = fetch(mut m)
+    let _ = m.read(base.to_u16())
+    (base + m.cpu.y).to_u16()
+}
+
+priv fn abs(mut m: Machine) -> u16 {
+    fetch16(mut m)
+}
+
+@overflow(wrap)
+priv fn absx(mut m: Machine, dummy: bool) -> u16 {
+    let base = fetch16(mut m)
+    let addr = base + m.cpu.x.to_u16()
+    if dummy || ((base & 0xFF00) != (addr & 0xFF00)) {
+        let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+    }
+    addr
+}
+
+@overflow(wrap)
+priv fn absy(mut m: Machine, dummy: bool) -> u16 {
+    let base = fetch16(mut m)
+    let addr = base + m.cpu.y.to_u16()
+    if dummy || ((base & 0xFF00) != (addr & 0xFF00)) {
+        let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+    }
+    addr
+}
+
+@overflow(wrap)
+priv fn indx(mut m: Machine) -> u16 {
+    let base = fetch(mut m)
+    let _ = m.read(base.to_u16())
+    let ptr = (base + m.cpu.x).to_u16() & 0xFF
+    let lo = m.read(ptr)
+    let hi = m.read((ptr + 1) & 0xFF)
+    lo.to_u16() | (hi.to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn indy(mut m: Machine, dummy: bool) -> u16 {
+    let ptr = fetch(mut m).to_u16()
+    let lo = m.read(ptr)
+    let hi = m.read((ptr + 1) & 0xFF)
+    let base = lo.to_u16() | (hi.to_u16() << 8)
+    let addr = base + m.cpu.y.to_u16()
+    if dummy || ((base & 0xFF00) != (addr & 0xFF00)) {
+        let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+    }
+    addr
+}
+
+@overflow(wrap)
+priv fn adc(mut m: Machine, v: u8) {
+    let c: u8 = if m.cpu.flag(C) { 1 } else { 0 }
+    let sum = m.cpu.a.to_u16() + v.to_u16() + c.to_u16()
+    let r = sum.to_u8()
+    m.cpu.set_flag(C, sum > 0xFF)
+    m.cpu.set_flag(V, ((m.cpu.a ^ r) & (v ^ r) & 0x80) != 0)
+    m.cpu.a = r
+    m.cpu.set_zn(r)
+}
+
+priv fn sbc(mut m: Machine, v: u8) {
+    adc(mut m, ~v)
+}
+
+@overflow(wrap)
+priv fn cmp_reg(mut m: Machine, reg: u8, v: u8) {
+    let r = reg - v
+    m.cpu.set_flag(C, reg >= v)
+    m.cpu.set_zn(r)
+}
+
+@overflow(wrap)
+priv fn branch(mut m: Machine, take: bool) {
+    let off = fetch(mut m)
+    if !take {
+        return
+    }
+    let _ = m.read(m.cpu.pc)
+    let rel = off.to_i8().to_i16()
+    let target = (m.cpu.pc.to_i16() + rel).to_u16()
+    if (m.cpu.pc & 0xFF00) != (target & 0xFF00) {
+        let _ = m.read((m.cpu.pc & 0xFF00) | (target & 0x00FF))
+    }
+    m.cpu.pc = target
+}
+
+@overflow(wrap)
+priv fn asl_v(mut m: Machine, v: u8) -> u8 {
+    m.cpu.set_flag(C, (v & 0x80) != 0)
+    let r = v << 1
+    m.cpu.set_zn(r)
+    r
+}
+
+@overflow(wrap)
+priv fn lsr_v(mut m: Machine, v: u8) -> u8 {
+    m.cpu.set_flag(C, (v & 1) != 0)
+    let r = v >> 1
+    m.cpu.set_zn(r)
+    r
+}
+
+@overflow(wrap)
+priv fn rol_v(mut m: Machine, v: u8) -> u8 {
+    let c: u8 = if m.cpu.flag(C) { 1 } else { 0 }
+    m.cpu.set_flag(C, (v & 0x80) != 0)
+    let r = (v << 1) | c
+    m.cpu.set_zn(r)
+    r
+}
+
+@overflow(wrap)
+priv fn ror_v(mut m: Machine, v: u8) -> u8 {
+    let c: u8 = if m.cpu.flag(C) { 0x80 } else { 0 }
+    m.cpu.set_flag(C, (v & 1) != 0)
+    let r = (v >> 1) | c
+    m.cpu.set_zn(r)
+    r
+}
+
+@derive(Copy)
+priv enum RmwOp {
+    Asl
+    Rol
+    Lsr
+    Ror
+    Dec
+    Inc
+}
+
+@overflow(wrap)
+priv fn rmw(mut m: Machine, addr: u16, op: RmwOp) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = match op {
+        .Asl => asl_v(mut m, v),
+        .Rol => rol_v(mut m, v),
+        .Lsr => lsr_v(mut m, v),
+        .Ror => ror_v(mut m, v),
+        .Dec => {
+            let d = v - 1
+            m.cpu.set_zn(d)
+            d
+        }
+        .Inc => {
+            let d = v + 1
+            m.cpu.set_zn(d)
+            d
+        }
+    }
+    m.write(addr, r)
+}
+
+priv fn slo(mut m: Machine, addr: u16) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = asl_v(mut m, v)
+    m.write(addr, r)
+    m.cpu.a |= r
+    m.cpu.set_zn(m.cpu.a)
+}
+
+priv fn rla(mut m: Machine, addr: u16) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = rol_v(mut m, v)
+    m.write(addr, r)
+    m.cpu.a &= r
+    m.cpu.set_zn(m.cpu.a)
+}
+
+priv fn sre(mut m: Machine, addr: u16) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = lsr_v(mut m, v)
+    m.write(addr, r)
+    m.cpu.a ^= r
+    m.cpu.set_zn(m.cpu.a)
+}
+
+priv fn rra(mut m: Machine, addr: u16) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = ror_v(mut m, v)
+    m.write(addr, r)
+    adc(mut m, r)
+}
+
+@overflow(wrap)
+priv fn dcp(mut m: Machine, addr: u16) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = v - 1
+    m.write(addr, r)
+    cmp_reg(mut m, m.cpu.a, r)
+}
+
+@overflow(wrap)
+priv fn isb(mut m: Machine, addr: u16) {
+    let v = m.read(addr)
+    m.write(addr, v)
+    let r = v + 1
+    m.write(addr, r)
+    sbc(mut m, r)
+}
+
+priv fn lax(mut m: Machine, v: u8) {
+    m.cpu.a = v
+    m.cpu.x = v
+    m.cpu.set_zn(v)
+}
+
+@overflow(wrap)
+priv fn interrupt(mut m: Machine, nmi: bool, brk: bool) {
+    if brk {
+        let _ = fetch(mut m)
+    } else {
+        let _ = m.read(m.cpu.pc)
+        let _ = m.read(m.cpu.pc)
+    }
+    push(mut m, (m.cpu.pc >> 8).to_u8())
+    push(mut m, m.cpu.pc.to_u8())
+    let status = if brk { m.cpu.p | B | U } else { (m.cpu.p | U) & ~B }
+    push(mut m, status)
+    m.cpu.set_flag(I, true)
+    let vec = if nmi { 0xFFFA } else { 0xFFFE }
+    let lo = m.read(vec)
+    let hi = m.read(vec + 1)
+    m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+    if nmi {
+        m.cpu.nmi_pending = false
+    }
+}
+
+@overflow(wrap)
+pub fn Machine.step(mut m: Machine) {
+    if m.cpu.jammed {
+        m.tick()
+        return
+    }
+    m.dmc_dma()
+    if m.cpu.nmi_pending && !m.cpu.nmi_defer {
+        interrupt(mut m, true, false)
+        return
+    }
+    m.cpu.nmi_defer = false
+    if m.irq_line() && !m.cpu.irq_defer && !m.cpu.flag(I) {
+        interrupt(mut m, false, false)
+        return
+    }
+    m.cpu.irq_defer = false
+    let op = fetch(mut m)
+    match op {
+        0x00 => interrupt(mut m, false, true),
+        0x01 => { let a = indx(mut m); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x05 => { let a = zp(mut m); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x06 => rmw(mut m, zp(mut m), .Asl),
+        0x08 => { let _ = m.read(m.cpu.pc); push(mut m, m.cpu.p | B | U) }
+        0x09 => { let v = fetch(mut m); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x0A => { let _ = m.read(m.cpu.pc); m.cpu.a = asl_v(mut m, m.cpu.a) }
+        0x0D => { let a = abs(mut m); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x0E => rmw(mut m, abs(mut m), .Asl),
+        0x10 => branch(mut m, !m.cpu.flag(N)),
+        0x11 => { let a = indy(mut m, false); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x15 => { let a = zpx(mut m); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x16 => rmw(mut m, zpx(mut m), .Asl),
+        0x18 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(C, false) }
+        0x19 => { let a = absy(mut m, false); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x1D => { let a = absx(mut m, false); let v = m.read(a); m.cpu.a |= v; m.cpu.set_zn(m.cpu.a) }
+        0x1E => rmw(mut m, absx(mut m, true), .Asl),
+        0x20 => {
+            let lo = fetch(mut m)
+            let _ = m.read(0x0100 | m.cpu.sp.to_u16())
+            push(mut m, (m.cpu.pc >> 8).to_u8())
+            push(mut m, m.cpu.pc.to_u8())
+            let hi = fetch(mut m)
+            m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+        }
+        0x21 => { let a = indx(mut m); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x24 => {
+            let a = zp(mut m)
+            let v = m.read(a)
+            m.cpu.set_flag(Z, (m.cpu.a & v) == 0)
+            m.cpu.set_flag(V, (v & 0x40) != 0)
+            m.cpu.set_flag(N, (v & 0x80) != 0)
+        }
+        0x25 => { let a = zp(mut m); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x26 => rmw(mut m, zp(mut m), .Rol),
+        0x28 => {
+            let _ = m.read(m.cpu.pc)
+            let _ = m.read(0x0100 | m.cpu.sp.to_u16())
+            m.cpu.p = (pull(mut m) & ~B) | U
+        }
+        0x29 => { let v = fetch(mut m); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x2A => { let _ = m.read(m.cpu.pc); m.cpu.a = rol_v(mut m, m.cpu.a) }
+        0x2C => {
+            let a = abs(mut m)
+            let v = m.read(a)
+            m.cpu.set_flag(Z, (m.cpu.a & v) == 0)
+            m.cpu.set_flag(V, (v & 0x40) != 0)
+            m.cpu.set_flag(N, (v & 0x80) != 0)
+        }
+        0x2D => { let a = abs(mut m); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x2E => rmw(mut m, abs(mut m), .Rol),
+        0x30 => branch(mut m, m.cpu.flag(N)),
+        0x31 => { let a = indy(mut m, false); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x35 => { let a = zpx(mut m); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x36 => rmw(mut m, zpx(mut m), .Rol),
+        0x38 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(C, true) }
+        0x39 => { let a = absy(mut m, false); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x3D => { let a = absx(mut m, false); let v = m.read(a); m.cpu.a &= v; m.cpu.set_zn(m.cpu.a) }
+        0x3E => rmw(mut m, absx(mut m, true), .Rol),
+        0x40 => {
+            let _ = m.read(m.cpu.pc)
+            let _ = m.read(0x0100 | m.cpu.sp.to_u16())
+            m.cpu.p = (pull(mut m) & ~B) | U
+            let lo = pull(mut m)
+            let hi = pull(mut m)
+            m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+        }
+        0x41 => { let a = indx(mut m); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x45 => { let a = zp(mut m); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x46 => rmw(mut m, zp(mut m), .Lsr),
+        0x48 => { let _ = m.read(m.cpu.pc); push(mut m, m.cpu.a) }
+        0x49 => { let v = fetch(mut m); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x4A => { let _ = m.read(m.cpu.pc); m.cpu.a = lsr_v(mut m, m.cpu.a) }
+        0x4C => { m.cpu.pc = fetch16(mut m) }
+        0x4D => { let a = abs(mut m); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x4E => rmw(mut m, abs(mut m), .Lsr),
+        0x50 => branch(mut m, !m.cpu.flag(V)),
+        0x51 => { let a = indy(mut m, false); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x55 => { let a = zpx(mut m); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x56 => rmw(mut m, zpx(mut m), .Lsr),
+        0x58 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(I, false) }
+        0x59 => { let a = absy(mut m, false); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x5D => { let a = absx(mut m, false); let v = m.read(a); m.cpu.a ^= v; m.cpu.set_zn(m.cpu.a) }
+        0x5E => rmw(mut m, absx(mut m, true), .Lsr),
+        0x60 => {
+            let _ = m.read(m.cpu.pc)
+            let _ = m.read(0x0100 | m.cpu.sp.to_u16())
+            let lo = pull(mut m)
+            let hi = pull(mut m)
+            m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+            let _ = m.read(m.cpu.pc)
+            m.cpu.pc += 1
+        }
+        0x61 => { let a = indx(mut m); adc(mut m, m.read(a)) }
+        0x65 => { let a = zp(mut m); adc(mut m, m.read(a)) }
+        0x66 => rmw(mut m, zp(mut m), .Ror),
+        0x68 => {
+            let _ = m.read(m.cpu.pc)
+            let _ = m.read(0x0100 | m.cpu.sp.to_u16())
+            m.cpu.a = pull(mut m)
+            m.cpu.set_zn(m.cpu.a)
+        }
+        0x69 => adc(mut m, fetch(mut m)),
+        0x6A => { let _ = m.read(m.cpu.pc); m.cpu.a = ror_v(mut m, m.cpu.a) }
+        0x6C => {
+            let ptr = fetch16(mut m)
+            let lo = m.read(ptr)
+            let hi_addr = (ptr & 0xFF00) | ((ptr + 1) & 0x00FF)
+            let hi = m.read(hi_addr)
+            m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+        }
+        0x6D => { let a = abs(mut m); adc(mut m, m.read(a)) }
+        0x6E => rmw(mut m, abs(mut m), .Ror),
+        0x70 => branch(mut m, m.cpu.flag(V)),
+        0x71 => { let a = indy(mut m, false); adc(mut m, m.read(a)) }
+        0x75 => { let a = zpx(mut m); adc(mut m, m.read(a)) }
+        0x76 => rmw(mut m, zpx(mut m), .Ror),
+        0x78 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(I, true) }
+        0x79 => { let a = absy(mut m, false); adc(mut m, m.read(a)) }
+        0x7D => { let a = absx(mut m, false); adc(mut m, m.read(a)) }
+        0x7E => rmw(mut m, absx(mut m, true), .Ror),
+        0x81 => { let a = indx(mut m); m.write(a, m.cpu.a) }
+        0x84 => { let a = zp(mut m); m.write(a, m.cpu.y) }
+        0x85 => { let a = zp(mut m); m.write(a, m.cpu.a) }
+        0x86 => { let a = zp(mut m); m.write(a, m.cpu.x) }
+        0x88 => { let _ = m.read(m.cpu.pc); m.cpu.y -= 1; m.cpu.set_zn(m.cpu.y) }
+        0x8A => { let _ = m.read(m.cpu.pc); m.cpu.a = m.cpu.x; m.cpu.set_zn(m.cpu.a) }
+        0x8C => { let a = abs(mut m); m.write(a, m.cpu.y) }
+        0x8D => { let a = abs(mut m); m.write(a, m.cpu.a) }
+        0x8E => { let a = abs(mut m); m.write(a, m.cpu.x) }
+        0x90 => branch(mut m, !m.cpu.flag(C)),
+        0x91 => { let a = indy(mut m, true); m.write(a, m.cpu.a) }
+        0x94 => { let a = zpx(mut m); m.write(a, m.cpu.y) }
+        0x95 => { let a = zpx(mut m); m.write(a, m.cpu.a) }
+        0x96 => { let a = zpy(mut m); m.write(a, m.cpu.x) }
+        0x98 => { let _ = m.read(m.cpu.pc); m.cpu.a = m.cpu.y; m.cpu.set_zn(m.cpu.a) }
+        0x99 => { let a = absy(mut m, true); m.write(a, m.cpu.a) }
+        0x9A => { let _ = m.read(m.cpu.pc); m.cpu.sp = m.cpu.x }
+        0x9D => { let a = absx(mut m, true); m.write(a, m.cpu.a) }
+        0xA0 => { m.cpu.y = fetch(mut m); m.cpu.set_zn(m.cpu.y) }
+        0xA1 => { let a = indx(mut m); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xA2 => { m.cpu.x = fetch(mut m); m.cpu.set_zn(m.cpu.x) }
+        0xA4 => { let a = zp(mut m); m.cpu.y = m.read(a); m.cpu.set_zn(m.cpu.y) }
+        0xA5 => { let a = zp(mut m); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xA6 => { let a = zp(mut m); m.cpu.x = m.read(a); m.cpu.set_zn(m.cpu.x) }
+        0xA8 => { let _ = m.read(m.cpu.pc); m.cpu.y = m.cpu.a; m.cpu.set_zn(m.cpu.y) }
+        0xA9 => { m.cpu.a = fetch(mut m); m.cpu.set_zn(m.cpu.a) }
+        0xAA => { let _ = m.read(m.cpu.pc); m.cpu.x = m.cpu.a; m.cpu.set_zn(m.cpu.x) }
+        0xAC => { let a = abs(mut m); m.cpu.y = m.read(a); m.cpu.set_zn(m.cpu.y) }
+        0xAD => { let a = abs(mut m); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xAE => { let a = abs(mut m); m.cpu.x = m.read(a); m.cpu.set_zn(m.cpu.x) }
+        0xB0 => branch(mut m, m.cpu.flag(C)),
+        0xB1 => { let a = indy(mut m, false); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xB4 => { let a = zpx(mut m); m.cpu.y = m.read(a); m.cpu.set_zn(m.cpu.y) }
+        0xB5 => { let a = zpx(mut m); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xB6 => { let a = zpy(mut m); m.cpu.x = m.read(a); m.cpu.set_zn(m.cpu.x) }
+        0xB8 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(V, false) }
+        0xB9 => { let a = absy(mut m, false); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xBA => { let _ = m.read(m.cpu.pc); m.cpu.x = m.cpu.sp; m.cpu.set_zn(m.cpu.x) }
+        0xBC => { let a = absx(mut m, false); m.cpu.y = m.read(a); m.cpu.set_zn(m.cpu.y) }
+        0xBD => { let a = absx(mut m, false); m.cpu.a = m.read(a); m.cpu.set_zn(m.cpu.a) }
+        0xBE => { let a = absy(mut m, false); m.cpu.x = m.read(a); m.cpu.set_zn(m.cpu.x) }
+        0xC0 => cmp_reg(mut m, m.cpu.y, fetch(mut m)),
+        0xC1 => { let a = indx(mut m); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xC4 => { let a = zp(mut m); cmp_reg(mut m, m.cpu.y, m.read(a)) }
+        0xC5 => { let a = zp(mut m); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xC6 => rmw(mut m, zp(mut m), .Dec),
+        0xC8 => { let _ = m.read(m.cpu.pc); m.cpu.y += 1; m.cpu.set_zn(m.cpu.y) }
+        0xC9 => cmp_reg(mut m, m.cpu.a, fetch(mut m)),
+        0xCA => { let _ = m.read(m.cpu.pc); m.cpu.x -= 1; m.cpu.set_zn(m.cpu.x) }
+        0xCC => { let a = abs(mut m); cmp_reg(mut m, m.cpu.y, m.read(a)) }
+        0xCD => { let a = abs(mut m); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xCE => rmw(mut m, abs(mut m), .Dec),
+        0xD0 => branch(mut m, !m.cpu.flag(Z)),
+        0xD1 => { let a = indy(mut m, false); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xD5 => { let a = zpx(mut m); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xD6 => rmw(mut m, zpx(mut m), .Dec),
+        0xD8 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(D, false) }
+        0xD9 => { let a = absy(mut m, false); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xDD => { let a = absx(mut m, false); cmp_reg(mut m, m.cpu.a, m.read(a)) }
+        0xDE => rmw(mut m, absx(mut m, true), .Dec),
+        0xE0 => cmp_reg(mut m, m.cpu.x, fetch(mut m)),
+        0xE1 => { let a = indx(mut m); sbc(mut m, m.read(a)) }
+        0xE4 => { let a = zp(mut m); cmp_reg(mut m, m.cpu.x, m.read(a)) }
+        0xE5 => { let a = zp(mut m); sbc(mut m, m.read(a)) }
+        0xE6 => rmw(mut m, zp(mut m), .Inc),
+        0xE8 => { let _ = m.read(m.cpu.pc); m.cpu.x += 1; m.cpu.set_zn(m.cpu.x) }
+        0xE9 => sbc(mut m, fetch(mut m)),
+        0xEA => { let _ = m.read(m.cpu.pc) }
+        0xEC => { let a = abs(mut m); cmp_reg(mut m, m.cpu.x, m.read(a)) }
+        0xED => { let a = abs(mut m); sbc(mut m, m.read(a)) }
+        0xEE => rmw(mut m, abs(mut m), .Inc),
+        0xF0 => branch(mut m, m.cpu.flag(Z)),
+        0xF1 => { let a = indy(mut m, false); sbc(mut m, m.read(a)) }
+        0xF5 => { let a = zpx(mut m); sbc(mut m, m.read(a)) }
+        0xF6 => rmw(mut m, zpx(mut m), .Inc),
+        0xF8 => { let _ = m.read(m.cpu.pc); m.cpu.set_flag(D, true) }
+        0xF9 => { let a = absy(mut m, false); sbc(mut m, m.read(a)) }
+        0xFD => { let a = absx(mut m, false); sbc(mut m, m.read(a)) }
+        0xFE => rmw(mut m, absx(mut m, true), .Inc),
+        // unofficial
+        0x03 => slo(mut m, indx(mut m)),
+        0x07 => slo(mut m, zp(mut m)),
+        0x0F => slo(mut m, abs(mut m)),
+        0x13 => slo(mut m, indy(mut m, true)),
+        0x17 => slo(mut m, zpx(mut m)),
+        0x1B => slo(mut m, absy(mut m, true)),
+        0x1F => slo(mut m, absx(mut m, true)),
+        0x23 => rla(mut m, indx(mut m)),
+        0x27 => rla(mut m, zp(mut m)),
+        0x2F => rla(mut m, abs(mut m)),
+        0x33 => rla(mut m, indy(mut m, true)),
+        0x37 => rla(mut m, zpx(mut m)),
+        0x3B => rla(mut m, absy(mut m, true)),
+        0x3F => rla(mut m, absx(mut m, true)),
+        0x43 => sre(mut m, indx(mut m)),
+        0x47 => sre(mut m, zp(mut m)),
+        0x4F => sre(mut m, abs(mut m)),
+        0x53 => sre(mut m, indy(mut m, true)),
+        0x57 => sre(mut m, zpx(mut m)),
+        0x5B => sre(mut m, absy(mut m, true)),
+        0x5F => sre(mut m, absx(mut m, true)),
+        0x63 => rra(mut m, indx(mut m)),
+        0x67 => rra(mut m, zp(mut m)),
+        0x6F => rra(mut m, abs(mut m)),
+        0x73 => rra(mut m, indy(mut m, true)),
+        0x77 => rra(mut m, zpx(mut m)),
+        0x7B => rra(mut m, absy(mut m, true)),
+        0x7F => rra(mut m, absx(mut m, true)),
+        0x83 => { let a = indx(mut m); m.write(a, m.cpu.a & m.cpu.x) }
+        0x87 => { let a = zp(mut m); m.write(a, m.cpu.a & m.cpu.x) }
+        0x8F => { let a = abs(mut m); m.write(a, m.cpu.a & m.cpu.x) }
+        0x97 => { let a = zpy(mut m); m.write(a, m.cpu.a & m.cpu.x) }
+        0xA3 => { let a = indx(mut m); lax(mut m, m.read(a)) }
+        0xA7 => { let a = zp(mut m); lax(mut m, m.read(a)) }
+        0xAF => { let a = abs(mut m); lax(mut m, m.read(a)) }
+        0xB3 => { let a = indy(mut m, false); lax(mut m, m.read(a)) }
+        0xB7 => { let a = zpy(mut m); lax(mut m, m.read(a)) }
+        0xBF => { let a = absy(mut m, false); lax(mut m, m.read(a)) }
+        0xC3 => dcp(mut m, indx(mut m)),
+        0xC7 => dcp(mut m, zp(mut m)),
+        0xCF => dcp(mut m, abs(mut m)),
+        0xD3 => dcp(mut m, indy(mut m, true)),
+        0xD7 => dcp(mut m, zpx(mut m)),
+        0xDB => dcp(mut m, absy(mut m, true)),
+        0xDF => dcp(mut m, absx(mut m, true)),
+        0xE3 => isb(mut m, indx(mut m)),
+        0xE7 => isb(mut m, zp(mut m)),
+        0xEF => isb(mut m, abs(mut m)),
+        0xF3 => isb(mut m, indy(mut m, true)),
+        0xF7 => isb(mut m, zpx(mut m)),
+        0xFB => isb(mut m, absy(mut m, true)),
+        0xFF => isb(mut m, absx(mut m, true)),
+        0xEB => sbc(mut m, fetch(mut m)),
+        0x8B => {
+            let v = fetch(mut m)
+            m.cpu.a = (m.cpu.a | 0xEE) & m.cpu.x & v
+            m.cpu.set_zn(m.cpu.a)
+        }
+        0xAB => {
+            let v = fetch(mut m)
+            let r = (m.cpu.a | 0xFF) & v
+            m.cpu.a = r
+            m.cpu.x = r
+            m.cpu.set_zn(r)
+        }
+        0x9C => {
+            let base = fetch16(mut m)
+            let addr = base + m.cpu.x.to_u16()
+            let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+            let val = m.cpu.y & (((base >> 8).to_u8()) + 1)
+            let dest = if ((base & 0xFF) + m.cpu.x.to_u16()) > 0xFF {
+                (val.to_u16() << 8) | (addr & 0x00FF)
+            } else {
+                addr
+            }
+            m.write(dest, val)
+        }
+        0x9E => {
+            let base = fetch16(mut m)
+            let addr = base + m.cpu.y.to_u16()
+            let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+            let val = m.cpu.x & (((base >> 8).to_u8()) + 1)
+            let dest = if ((base & 0xFF) + m.cpu.y.to_u16()) > 0xFF {
+                (val.to_u16() << 8) | (addr & 0x00FF)
+            } else {
+                addr
+            }
+            m.write(dest, val)
+        }
+        0x93 => {
+            let ptr = fetch(mut m).to_u16()
+            let lo = m.read(ptr)
+            let hi = m.read((ptr + 1) & 0xFF)
+            let base = lo.to_u16() | (hi.to_u16() << 8)
+            let addr = base + m.cpu.y.to_u16()
+            let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+            let val = m.cpu.a & m.cpu.x & (((base >> 8).to_u8()) + 1)
+            let dest = if ((base & 0xFF) + m.cpu.y.to_u16()) > 0xFF {
+                (val.to_u16() << 8) | (addr & 0x00FF)
+            } else {
+                addr
+            }
+            m.write(dest, val)
+        }
+        0x9F => {
+            let base = fetch16(mut m)
+            let addr = base + m.cpu.y.to_u16()
+            let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+            let val = m.cpu.a & m.cpu.x & (((base >> 8).to_u8()) + 1)
+            let dest = if ((base & 0xFF) + m.cpu.y.to_u16()) > 0xFF {
+                (val.to_u16() << 8) | (addr & 0x00FF)
+            } else {
+                addr
+            }
+            m.write(dest, val)
+        }
+        0x9B => {
+            let base = fetch16(mut m)
+            let addr = base + m.cpu.y.to_u16()
+            let _ = m.read((base & 0xFF00) | (addr & 0x00FF))
+            m.cpu.sp = m.cpu.a & m.cpu.x
+            let val = m.cpu.sp & (((base >> 8).to_u8()) + 1)
+            let dest = if ((base & 0xFF) + m.cpu.y.to_u16()) > 0xFF {
+                (val.to_u16() << 8) | (addr & 0x00FF)
+            } else {
+                addr
+            }
+            m.write(dest, val)
+        }
+        0xBB => {
+            let a = absy(mut m, false)
+            let v = m.read(a) & m.cpu.sp
+            m.cpu.a = v
+            m.cpu.x = v
+            m.cpu.sp = v
+            m.cpu.set_zn(v)
+        }
+        0x0B | 0x2B => {
+            let v = fetch(mut m)
+            m.cpu.a &= v
+            m.cpu.set_zn(m.cpu.a)
+            m.cpu.set_flag(C, (m.cpu.a & 0x80) != 0)
+        }
+        0x4B => {
+            let v = fetch(mut m)
+            m.cpu.a &= v
+            m.cpu.set_flag(C, (m.cpu.a & 1) != 0)
+            m.cpu.a >>= 1
+            m.cpu.set_zn(m.cpu.a)
+        }
+        0x6B => {
+            let v = fetch(mut m)
+            m.cpu.a &= v
+            let c: u8 = if m.cpu.flag(C) { 0x80 } else { 0 }
+            m.cpu.a = (m.cpu.a >> 1) | c
+            m.cpu.set_zn(m.cpu.a)
+            m.cpu.set_flag(C, (m.cpu.a & 0x40) != 0)
+            m.cpu.set_flag(V, ((m.cpu.a >> 6) ^ (m.cpu.a >> 5)) & 1 != 0)
+        }
+        0xCB => {
+            let v = fetch(mut m)
+            let t = (m.cpu.a & m.cpu.x)
+            let r = t - v
+            m.cpu.set_flag(C, t >= v)
+            m.cpu.x = r
+            m.cpu.set_zn(r)
+        }
+        0x04 | 0x44 | 0x64 => { let a = zp(mut m); let _ = m.read(a) }
+        0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => { let a = zpx(mut m); let _ = m.read(a) }
+        0x0C => { let a = abs(mut m); let _ = m.read(a) }
+        0x1C | 0x3C | 0x5C | 0x7C | 0xDC | 0xFC => { let a = absx(mut m, false); let _ = m.read(a) }
+        0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => { let _ = m.read(m.cpu.pc) }
+        0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => { let _ = fetch(mut m) }
+        0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 => {
+            m.cpu.jammed = true
+        }
+    }
+    // Poll NMI and IRQ two PPU dots into the last cycle. An edge on the final
+    // dot is late enough that the next instruction still runs.
+    if m.cpu.nmi_pending && !m.nmi_after_two_dots {
+        m.cpu.nmi_defer = true
+    } else {
+        m.cpu.nmi_defer = false
+    }
+    m.cpu.irq_defer = m.irq_line() && !m.irq_after_two_dots
+}

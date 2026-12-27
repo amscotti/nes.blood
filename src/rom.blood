@@ -1,0 +1,190 @@
+namespace nes
+
+pub const ZIP_MAX_OUT: u64 = 16 * 1024 * 1024
+
+pub struct RomError {
+    pub message: str
+}
+
+priv fn rom_err(move message: str) -> RomError {
+    RomError { message }
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ends_with_ext(path: str, a: u8, b: u8, c: u8, d: u8) -> bool {
+    let bytes: [u8] = path
+    let n = bytes.len()
+    n > 4 && bytes[n - 4] == a && lower_ascii(bytes[n - 3]) == b && lower_ascii(bytes[n - 2]) == c && lower_ascii(bytes[n - 1]) == d
+}
+
+pub fn rom_stem(path: str) -> str {
+    if ends_with_ext(path, '.', 'n', 'e', 's') || ends_with_ext(path, '.', 'z', 'i', 'p') {
+        return path[..path.len() - 4].clone()
+    }
+    path.clone()
+}
+
+pub fn looks_like_zip(path: str, bytes: [u8]) -> bool {
+    if bytes.len() >= 4 && bytes[0] == 'P' && bytes[1] == 'K' {
+        return true
+    }
+    ends_with_ext(path, '.', 'z', 'i', 'p')
+}
+
+priv fn u16_le(bytes: [u8], at: u64) -> u16 fails { RomError } {
+    if at + 2 > bytes.len() {
+        fail rom_err("zip archive is corrupt")
+    }
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn u32_le(bytes: [u8], at: u64) -> u32 fails { RomError } {
+    if at + 4 > bytes.len() {
+        fail rom_err("zip archive is corrupt")
+    }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1].to_u32()
+    let b2 = bytes[at + 2].to_u32()
+    let b3 = bytes[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn name_is_nes(bytes: [u8], at: u64, len: u64) -> bool {
+    if len < 4 || at + len > bytes.len() {
+        return false
+    }
+    let a = bytes[at + len - 4]
+    let b = bytes[at + len - 3]
+    let c = bytes[at + len - 2]
+    let d = bytes[at + len - 1]
+    let dot = a == '.'
+    let n = b == 'n' || b == 'N'
+    let e = c == 'e' || c == 'E'
+    let s = d == 's' || d == 'S'
+    dot && n && e && s
+}
+
+priv fn find_eocd(bytes: [u8]) -> u64 fails { RomError } {
+    if bytes.len() < 22 {
+        fail rom_err("zip archive is corrupt")
+    }
+    let max_back = if bytes.len() > 22 + 65535 { 22 + 65535 } else { bytes.len() }
+    let i: u64 = 0
+    while i + 22 <= max_back {
+        let at = bytes.len() - 22 - i
+        if bytes[at] == 0x50 && bytes[at + 1] == 0x4B && bytes[at + 2] == 0x05 && bytes[at + 3] == 0x06 {
+            return at
+        }
+        i += 1
+    }
+    fail rom_err("zip archive is corrupt")
+}
+
+priv fn inflate_entry(comp: [u8], method: u16, uncomp: u32) -> Vec<u8> fails { RomError } {
+    if uncomp.to_u64() > ZIP_MAX_OUT {
+        fail rom_err("zip entry is larger than 16 MiB")
+    }
+    if method == 0 {
+        if comp.len() != uncomp.to_u64() {
+            fail rom_err("zip archive is corrupt")
+        }
+        return comp.to_vec()
+    }
+    if method != 8 {
+        fail rom_err("zip entry uses an unsupported compression method")
+    }
+    let out = try {
+        std.compress.deflate.inflate_raw(comp, ZIP_MAX_OUT)?
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => fail rom_err("zip archive is corrupt"),
+    }
+    if out.len() != uncomp.to_u64() && uncomp != 0 {
+        fail rom_err("zip archive is corrupt")
+    }
+    if out.len() > ZIP_MAX_OUT {
+        fail rom_err("zip entry is larger than 16 MiB")
+    }
+    out
+}
+
+pub fn extract_nes_from_zip(bytes: [u8]) -> Vec<u8> fails { RomError } {
+    let eocd = find_eocd(bytes)?
+    let eocd_comment_len = u16_le(bytes, eocd + 20)?.to_u64()
+    if eocd + 22 + eocd_comment_len != bytes.len() {
+        fail rom_err("zip archive is corrupt")
+    }
+    let entries = u16_le(bytes, eocd + 10)?
+    let cd_size = u32_le(bytes, eocd + 12)?.to_u64()
+    let cd_off = u32_le(bytes, eocd + 16)?.to_u64()
+    if cd_off + cd_size > bytes.len() {
+        fail rom_err("zip archive is corrupt")
+    }
+    let at = cd_off
+    for _ in 0u16..entries {
+        if at + 46 > bytes.len() {
+            fail rom_err("zip archive is corrupt")
+        }
+        if !(bytes[at] == 0x50 && bytes[at + 1] == 0x4B && bytes[at + 2] == 0x01 && bytes[at + 3] == 0x02) {
+            fail rom_err("zip archive is corrupt")
+        }
+        let cd_flags = u16_le(bytes, at + 8)?
+        let method = u16_le(bytes, at + 10)?
+        let crc = u32_le(bytes, at + 16)?
+        let comp_size = u32_le(bytes, at + 20)?
+        let uncomp = u32_le(bytes, at + 24)?
+        let name_len = u16_le(bytes, at + 28)?.to_u64()
+        let extra_len = u16_le(bytes, at + 30)?.to_u64()
+        let comment_len = u16_le(bytes, at + 32)?.to_u64()
+        let local_off = u32_le(bytes, at + 42)?.to_u64()
+        if at + 46 + name_len + extra_len + comment_len > bytes.len() {
+            fail rom_err("zip archive is corrupt")
+        }
+        if name_is_nes(bytes, at + 46, name_len) {
+            if (cd_flags & 1) != 0 {
+                fail rom_err("encrypted zip entries are not supported")
+            }
+            if uncomp.to_u64() > ZIP_MAX_OUT {
+                fail rom_err("zip entry is larger than 16 MiB")
+            }
+            if local_off + 30 > bytes.len() {
+                fail rom_err("zip archive is corrupt")
+            }
+            if !(bytes[local_off] == 0x50 && bytes[local_off + 1] == 0x4B && bytes[local_off + 2] == 0x03 && bytes[local_off + 3] == 0x04) {
+                fail rom_err("zip archive is corrupt")
+            }
+            let local_flags = u16_le(bytes, local_off + 6)?
+            if (local_flags & 1) != 0 {
+                fail rom_err("encrypted zip entries are not supported")
+            }
+            let local_name = u16_le(bytes, local_off + 26)?.to_u64()
+            let local_extra = u16_le(bytes, local_off + 28)?.to_u64()
+            let data_at = local_off + 30 + local_name + local_extra
+            if data_at + comp_size.to_u64() > bytes.len() {
+                fail rom_err("zip archive is corrupt")
+            }
+            let payload = inflate_entry(bytes[data_at..data_at + comp_size.to_u64()], method, uncomp)?
+            if std.hash.crc32(payload) != crc {
+                fail rom_err("zip archive is corrupt")
+            }
+            return payload
+        }
+        at += 46 + name_len + extra_len + comment_len
+    }
+    fail rom_err("zip archive has no .nes entry")
+}
+
+pub fn rom_bytes_from_memory(path: str, move bytes: Vec<u8>) -> Vec<u8> fails { RomError } {
+    if looks_like_zip(path, bytes) {
+        extract_nes_from_zip(bytes)?
+    } else {
+        bytes
+    }
+}
+
+pub fn read_rom_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RomError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    rom_bytes_from_memory(path, move bytes)?
+}

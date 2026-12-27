@@ -1,0 +1,700 @@
+namespace nes
+
+pub struct Ppu {
+    pub vram: Vec<u8>
+    pub palette: Vec<u8>
+    pub oam: Vec<u8>
+    pub ctrl: u8
+    pub mask: u8
+    pub status: u8
+    pub oam_addr: u8
+    pub v: u16
+    pub t: u16
+    pub fine_x: u8
+    pub w: bool
+    pub read_buf: u8
+    pub scanline: u16
+    pub dot: u16
+    pub odd: bool
+    pub frame: u64
+    pub nmi_edge: bool
+    pub open_bus: u8
+    pub fb: Vec<u8>
+    pub tile_fb: Vec<i16>
+    pub bg_shift_lo: u16
+    pub bg_shift_hi: u16
+    pub at_shift_lo: u16
+    pub at_shift_hi: u16
+    pub at_latch_lo: bool
+    pub at_latch_hi: bool
+    pub nt_byte: u8
+    pub nt_cur: u8
+    pub nt_next: u8
+    pub bg_tile_nonempty: Vec<u8>
+    pub at_byte: u8
+    pub bg_lo: u8
+    pub bg_hi: u8
+    pub sec_oam: Vec<u8>
+    pub spr_count: u8
+    pub spr_lo: [u8; 8]
+    pub spr_hi: [u8; 8]
+    pub spr_attr: [u8; 8]
+    pub spr_x: [u8; 8]
+    pub spr_zero_here: bool
+    pub suppress_vbl: bool
+    pub bus_addr: u16
+    pub vbl_nmi: bool
+    pub skip_render: bool
+    pub a12_div: u8
+    pub scanline_emph: Vec<u8>
+}
+
+priv fn ppu_zeros(n: u64) -> Vec<u8> {
+    let z: u8 = 0
+    Vec.filled(n, z)
+}
+
+priv fn tile_fill() -> Vec<i16> {
+    let z: i16 = -1
+    Vec.filled(960, z)
+}
+
+pub fn Ppu.power_on() -> Ppu {
+    let spr0: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    Ppu {
+        vram: ppu_zeros(4096),
+        palette: ppu_zeros(32),
+        oam: ppu_zeros(256),
+        ctrl: 0,
+        mask: 0,
+        status: 0,
+        oam_addr: 0,
+        v: 0,
+        t: 0,
+        fine_x: 0,
+        w: false,
+        read_buf: 0,
+        scanline: 0,
+        dot: 21,
+        odd: false,
+        frame: 0,
+        nmi_edge: false,
+        open_bus: 0,
+        fb: Vec.filled(61440, 0x0F),
+        tile_fb: tile_fill(),
+        bg_shift_lo: 0,
+        bg_shift_hi: 0,
+        at_shift_lo: 0,
+        at_shift_hi: 0,
+        at_latch_lo: false,
+        at_latch_hi: false,
+        nt_byte: 0,
+        nt_cur: 0,
+        nt_next: 0,
+        bg_tile_nonempty: ppu_zeros(960),
+        at_byte: 0,
+        bg_lo: 0,
+        bg_hi: 0,
+        sec_oam: ppu_zeros(32),
+        spr_count: 0,
+        spr_lo: spr0,
+        spr_hi: spr0,
+        spr_attr: spr0,
+        spr_x: spr0,
+        spr_zero_here: false,
+        suppress_vbl: false,
+        bus_addr: 0,
+        vbl_nmi: false,
+        skip_render: false,
+        a12_div: 0,
+        scanline_emph: ppu_zeros(240),
+    }
+}
+
+pub fn Ppu.rendering(ppu: Ppu) -> bool {
+    (ppu.mask & 0x18) != 0
+}
+
+@overflow(wrap)
+priv fn nt_index(mirror: Mirror, addr: u16) -> u64 {
+    let a = addr & 0x0FFF
+    match mirror {
+        .Horizontal => (((a / 0x0800) * 0x0400) + (a & 0x03FF)).to_u64(),
+        .Vertical => (a & 0x07FF).to_u64(),
+        .Single0 => (a & 0x03FF).to_u64(),
+        .Single1 => (0x0400 + (a & 0x03FF)).to_u64(),
+        .Four => a.to_u64(),
+    }
+}
+
+@overflow(wrap)
+priv fn pal_index(addr: u16) -> u64 {
+    let a = addr & 0x1F
+    if a == 0x10 || a == 0x14 || a == 0x18 || a == 0x1C {
+        (a - 0x10).to_u64()
+    } else {
+        a.to_u64()
+    }
+}
+
+pub fn Ppu.mem_read(mut ppu: Ppu, mut cart: Cart, addr: u16) -> u8 {
+    let a = addr & 0x3FFF
+    ppu.bus_addr = a
+    if a < 0x2000 {
+        cart.chr_read(a)
+    } else if a < 0x3F00 {
+        ppu.vram[nt_index(cart.mirror, a)]
+    } else {
+        let v = ppu.palette[pal_index(a)]
+        if (ppu.mask & 0x01) != 0 { v & 0x30 } else { v }
+    }
+}
+
+pub fn Ppu.mem_write(mut ppu: Ppu, mut cart: Cart, addr: u16, value: u8) {
+    let a = addr & 0x3FFF
+    ppu.bus_addr = a
+    if a < 0x2000 {
+        cart.chr_write(a, value)
+    } else if a < 0x3F00 {
+        let i = nt_index(cart.mirror, a)
+        ppu.vram[i] = value
+    } else {
+        ppu.palette[pal_index(a)] = value
+    }
+}
+
+@overflow(wrap)
+pub fn Ppu.cpu_read(mut ppu: Ppu, mut cart: Cart, reg: u8) -> u8 {
+    let r = reg & 7
+    if r == 2 {
+        // A read on the set clock, or the clock before it, suppresses this frame's flag.
+        if ppu.scanline == 241 && ppu.dot == 1 {
+            ppu.suppress_vbl = true
+        }
+        let v = (ppu.status & 0xE0) | (ppu.open_bus & 0x1F)
+        ppu.status &= 0x7F
+        ppu.vbl_nmi = false
+        ppu.w = false
+        ppu.open_bus = v
+        v
+    } else if r == 4 {
+        let v = ppu.oam[ppu.oam_addr.to_u64()]
+        if (ppu.oam_addr & 3) == 2 {
+            v &= 0xE3
+        }
+        ppu.open_bus = v
+        v
+    } else if r == 7 {
+        let addr = ppu.v
+        let data = ppu.mem_read(mut cart, addr)
+        let out = if (addr & 0x3FFF) >= 0x3F00 {
+            let saved_bus = ppu.bus_addr
+            ppu.read_buf = ppu.mem_read(mut cart, addr - 0x1000)
+            ppu.bus_addr = saved_bus
+            (data & 0x3F) | (ppu.open_bus & 0xC0)
+        } else {
+            let old = ppu.read_buf
+            ppu.read_buf = data
+            old
+        }
+        ppu.v = ppu.v + if (ppu.ctrl & 0x04) != 0 { 32 } else { 1 }
+        ppu.open_bus = out
+        out
+    } else {
+        ppu.open_bus
+    }
+}
+
+@overflow(wrap)
+pub fn Ppu.cpu_write(mut ppu: Ppu, mut cart: Cart, reg: u8, value: u8) {
+    ppu.open_bus = value
+    let r = reg & 7
+    if r == 0 {
+        let old_nmi = (ppu.ctrl & 0x80) != 0
+        ppu.ctrl = value
+        ppu.t = (ppu.t & 0xF3FF) | (((value & 3).to_u16()) << 10)
+        let new_nmi = (value & 0x80) != 0
+        if !old_nmi && new_nmi && ppu.vbl_nmi {
+            ppu.nmi_edge = true
+        }
+    } else if r == 1 {
+        ppu.mask = value
+    } else if r == 3 {
+        ppu.oam_addr = value
+    } else if r == 4 {
+        let v = if (ppu.oam_addr & 3) == 2 { value & 0xE3 } else { value }
+        ppu.oam[ppu.oam_addr.to_u64()] = v
+        ppu.oam_addr = ppu.oam_addr + 1
+    } else if r == 5 {
+        if !ppu.w {
+            ppu.t = (ppu.t & 0xFFE0) | ((value >> 3).to_u16())
+            ppu.fine_x = value & 7
+            ppu.w = true
+        } else {
+            ppu.t = (ppu.t & 0x8FFF) | (((value & 7).to_u16()) << 12)
+            ppu.t = (ppu.t & 0xFC1F) | (((value >> 3).to_u16()) << 5)
+            ppu.w = false
+        }
+    } else if r == 6 {
+        if !ppu.w {
+            ppu.t = (ppu.t & 0x00FF) | (((value & 0x3F).to_u16()) << 8)
+            ppu.w = true
+        } else {
+            ppu.t = (ppu.t & 0xFF00) | value.to_u16()
+            ppu.v = ppu.t
+            ppu.w = false
+        }
+    } else if r == 7 {
+        ppu.mem_write(mut cart, ppu.v, value)
+        ppu.v = ppu.v + if (ppu.ctrl & 0x04) != 0 { 32 } else { 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn inc_x(mut ppu: Ppu) {
+    if (ppu.v & 0x001F) == 31 {
+        ppu.v &= 0xFFE0
+        ppu.v ^= 0x0400
+    } else {
+        ppu.v += 1
+    }
+}
+
+@overflow(wrap)
+priv fn inc_y(mut ppu: Ppu) {
+    if (ppu.v & 0x7000) != 0x7000 {
+        ppu.v += 0x1000
+    } else {
+        ppu.v &= 0x8FFF
+        let y = (ppu.v & 0x03E0) >> 5
+        if y == 29 {
+            y = 0
+            ppu.v ^= 0x0800
+        } else if y == 31 {
+            y = 0
+        } else {
+            y += 1
+        }
+        ppu.v = (ppu.v & 0xFC1F) | (y << 5)
+    }
+}
+
+priv fn copy_x(mut ppu: Ppu) {
+    ppu.v = (ppu.v & 0xFBE0) | (ppu.t & 0x041F)
+}
+
+priv fn copy_y(mut ppu: Ppu) {
+    ppu.v = (ppu.v & 0x841F) | (ppu.t & 0x7BE0)
+}
+
+priv fn reload_shift(mut ppu: Ppu) {
+    ppu.bg_shift_lo = (ppu.bg_shift_lo & 0xFF00) | ppu.bg_lo.to_u16()
+    ppu.bg_shift_hi = (ppu.bg_shift_hi & 0xFF00) | ppu.bg_hi.to_u16()
+    ppu.at_latch_lo = (ppu.at_byte & 1) != 0
+    ppu.at_latch_hi = (ppu.at_byte & 2) != 0
+    // Attribute bits cover the whole tile, so they enter the low half together
+    // with the pattern bits. Feeding them one shift at a time made the palette
+    // arrive one tile after the pattern.
+    let fill_lo: u16 = if ppu.at_latch_lo { 0x00FF } else { 0 }
+    let fill_hi: u16 = if ppu.at_latch_hi { 0x00FF } else { 0 }
+    ppu.at_shift_lo = (ppu.at_shift_lo & 0xFF00) | fill_lo
+    ppu.at_shift_hi = (ppu.at_shift_hi & 0xFF00) | fill_hi
+    ppu.nt_cur = ppu.nt_next
+    ppu.nt_next = ppu.nt_byte
+}
+
+@overflow(wrap)
+priv fn shift_bg(mut ppu: Ppu) {
+    ppu.bg_shift_lo <<= 1
+    ppu.bg_shift_hi <<= 1
+    ppu.at_shift_lo <<= 1
+    ppu.at_shift_hi <<= 1
+}
+
+@overflow(wrap)
+priv fn bg_pixel(ppu: Ppu) -> (u8, u8) {
+    if (ppu.mask & 0x08) == 0 {
+        return (0, 0)
+    }
+    let bit = 15 - ppu.fine_x
+    let lo = ((ppu.bg_shift_lo >> bit) & 1).to_u8()
+    let hi = ((ppu.bg_shift_hi >> bit) & 1).to_u8()
+    let p = lo | (hi << 1)
+    let a0 = ((ppu.at_shift_lo >> bit) & 1).to_u8()
+    let a1 = ((ppu.at_shift_hi >> bit) & 1).to_u8()
+    (p, a0 | (a1 << 1))
+}
+
+@overflow(wrap)
+priv fn sprite_pixel(mut ppu: Ppu, x: u8) -> (u8, u8, bool, bool) {
+    if (ppu.mask & 0x10) == 0 {
+        return (0, 0, false, false)
+    }
+    if x < 8 && (ppu.mask & 0x04) == 0 {
+        return (0, 0, false, false)
+    }
+    let i: u8 = 0
+    while i < ppu.spr_count {
+        let sx = ppu.spr_x[i.to_u64()]
+        // Sprites do not wrap. A raw subtract would make X=255 cover the left edge.
+        if x < sx {
+            i += 1
+            continue
+        }
+        let dx = x - sx
+        if dx < 8 {
+            let col = dx
+            let flip = (ppu.spr_attr[i.to_u64()] & 0x40) != 0
+            let bit = if flip { col } else { 7 - col }
+            let lo = (ppu.spr_lo[i.to_u64()] >> bit) & 1
+            let hi = (ppu.spr_hi[i.to_u64()] >> bit) & 1
+            let p = lo | (hi << 1)
+            if p != 0 {
+                let pal = ppu.spr_attr[i.to_u64()] & 3
+                let behind = (ppu.spr_attr[i.to_u64()] & 0x20) != 0
+                let zero = i == 0 && ppu.spr_zero_here
+                return (p, pal, behind, zero)
+            }
+        }
+        i += 1
+    }
+    (0, 0, false, false)
+}
+
+@overflow(wrap)
+priv fn emit_pixel(mut ppu: Ppu) {
+    if ppu.scanline >= 240 || ppu.dot == 0 || ppu.dot > 256 {
+        return
+    }
+    let x = (ppu.dot - 1).to_u8()
+    let y = ppu.scanline
+    let (bp, ba) = bg_pixel(ppu)
+    let bg_p = bp
+    let bg_a = ba
+    if x < 8 && (ppu.mask & 0x02) == 0 {
+        bg_p = 0
+        bg_a = 0
+    }
+    if bg_p != 0 {
+        ppu.bg_tile_nonempty[((y.to_u64() >> 3) << 5) | (x.to_u64() >> 3)] = 1
+    }
+    let (sp, sa, behind, zero) = sprite_pixel(mut ppu, x)
+    if zero && bg_p != 0 && sp != 0 && x != 255 && (ppu.mask & 0x18) == 0x18 {
+        ppu.status |= 0x40
+    }
+    let pal_addr: u16 = 0x3F00
+    if bg_p == 0 && sp == 0 {
+        pal_addr = 0x3F00
+    } else if bg_p == 0 {
+        pal_addr = 0x3F10 + ((sa.to_u16()) << 2) + sp.to_u16()
+    } else if sp == 0 {
+        pal_addr = 0x3F00 + ((bg_a.to_u16()) << 2) + bg_p.to_u16()
+    } else if behind {
+        pal_addr = 0x3F00 + ((bg_a.to_u16()) << 2) + bg_p.to_u16()
+    } else {
+        pal_addr = 0x3F10 + ((sa.to_u16()) << 2) + sp.to_u16()
+    }
+    let color = ppu.palette[pal_index(pal_addr)] & 0x3F
+    if (ppu.mask & 0x01) != 0 {
+        color &= 0x30
+    }
+    let idx = y.to_u64() * 256 + x.to_u64()
+    ppu.fb[idx] = color
+}
+
+@overflow(wrap)
+priv fn fetch_bg(mut ppu: Ppu, mut cart: Cart, phase: u8) {
+    let fine_y = (ppu.v >> 12) & 7
+    if phase == 0 {
+        ppu.bus_addr = 0x2000 | (ppu.v & 0x0FFF)
+    } else if phase == 1 {
+        let addr = 0x2000 | (ppu.v & 0x0FFF)
+        ppu.nt_byte = ppu.mem_read(mut cart, addr)
+    } else if phase == 2 {
+        ppu.bus_addr = 0x23C0 | (ppu.v & 0x0C00) | ((ppu.v >> 4) & 0x38) | ((ppu.v >> 2) & 0x07)
+    } else if phase == 3 {
+        let addr = 0x23C0 | (ppu.v & 0x0C00) | ((ppu.v >> 4) & 0x38) | ((ppu.v >> 2) & 0x07)
+        let raw = ppu.mem_read(mut cart, addr)
+        let shift = (((ppu.v >> 4) & 4) | (ppu.v & 2)).to_u8()
+        ppu.at_byte = (raw >> shift) & 3
+    } else if phase == 4 {
+        let table = if (ppu.ctrl & 0x10) != 0 { 0x1000 } else { 0 }
+        ppu.bus_addr = table + (ppu.nt_byte.to_u16() << 4) + fine_y
+    } else if phase == 5 {
+        let table = if (ppu.ctrl & 0x10) != 0 { 0x1000 } else { 0 }
+        let addr = table + (ppu.nt_byte.to_u16() << 4) + fine_y
+        ppu.bg_lo = ppu.mem_read(mut cart, addr)
+    } else if phase == 6 {
+        let table = if (ppu.ctrl & 0x10) != 0 { 0x1000 } else { 0 }
+        ppu.bus_addr = table + (ppu.nt_byte.to_u16() << 4) + fine_y + 8
+    } else if phase == 7 {
+        let table = if (ppu.ctrl & 0x10) != 0 { 0x1000 } else { 0 }
+        let addr = table + (ppu.nt_byte.to_u16() << 4) + fine_y + 8
+        ppu.bg_hi = ppu.mem_read(mut cart, addr)
+    }
+}
+
+priv fn sprite_height(ppu: Ppu) -> u8 {
+    if (ppu.ctrl & 0x20) != 0 { 16 } else { 8 }
+}
+
+@overflow(wrap)
+priv fn eval_sprites(mut ppu: Ppu) {
+    // Simplified in-range evaluation at the start of the sprite fetch window.
+    let z: u8 = 0xFF
+    let i: u64 = 0
+    while i < 32 {
+        ppu.sec_oam[i] = z
+        i += 1
+    }
+    ppu.spr_count = 0
+    ppu.spr_zero_here = false
+    if ppu.scanline >= 240 {
+        return
+    }
+    let h = sprite_height(ppu)
+    let n: u8 = 0
+    let found: u8 = 0
+    while n < 64 {
+        let y = ppu.oam[(n.to_u64()) * 4]
+        let row = ppu.scanline.to_i16() - y.to_i16()
+        if row >= 0 && row < h.to_i16() {
+            if found < 8 {
+                let base = found.to_u64() * 4
+                ppu.sec_oam[base] = y
+                ppu.sec_oam[base + 1] = ppu.oam[n.to_u64() * 4 + 1]
+                ppu.sec_oam[base + 2] = ppu.oam[n.to_u64() * 4 + 2]
+                ppu.sec_oam[base + 3] = ppu.oam[n.to_u64() * 4 + 3]
+                if n == 0 {
+                    ppu.spr_zero_here = true
+                }
+                found += 1
+            } else {
+                ppu.status |= 0x20
+                break
+            }
+        }
+        n += 1
+    }
+    ppu.spr_count = found
+}
+
+@overflow(wrap)
+priv fn sprite_pattern_addr(ppu: Ppu, slot: u8) -> u16 {
+    let h = sprite_height(ppu)
+    if slot < ppu.spr_count {
+        let base = slot.to_u64() * 4
+        let y = ppu.sec_oam[base]
+        let tile = ppu.sec_oam[base + 1]
+        let attr = ppu.sec_oam[base + 2]
+        let row = (ppu.scanline - y.to_u16()).to_u8()
+        if (attr & 0x80) != 0 {
+            row = (h - 1) - row
+        }
+        if h == 16 {
+            let table = if (tile & 1) != 0 { 0x1000 } else { 0 }
+            let t = (tile & 0xFE).to_u16()
+            let fine = if row >= 8 { row - 8 } else { row }
+            let tile_i = if row >= 8 { t + 1 } else { t }
+            table + (tile_i << 4) + fine.to_u16()
+        } else {
+            let table = if (ppu.ctrl & 0x08) != 0 { 0x1000 } else { 0 }
+            table + (tile.to_u16() << 4) + row.to_u16()
+        }
+    } else if h == 16 {
+        0x1FF0
+    } else {
+        let table = if (ppu.ctrl & 0x08) != 0 { 0x1000 } else { 0 }
+        table + 0x0FF0
+    }
+}
+
+@overflow(wrap)
+priv fn fetch_sprite_step(mut ppu: Ppu, mut cart: Cart, slot: u8, phase: u8) {
+    let i = slot.to_u64()
+    if phase == 0 {
+        ppu.bus_addr = 0x2000 | (ppu.v & 0x0FFF)
+    } else if phase == 1 {
+        let addr = 0x2000 | (ppu.v & 0x0FFF)
+        let _ = ppu.mem_read(mut cart, addr)
+    } else if phase == 2 {
+        ppu.bus_addr = 0x23C0 | (ppu.v & 0x0C00) | ((ppu.v >> 4) & 0x38) | ((ppu.v >> 2) & 0x07)
+    } else if phase == 3 {
+        let addr = 0x23C0 | (ppu.v & 0x0C00) | ((ppu.v >> 4) & 0x38) | ((ppu.v >> 2) & 0x07)
+        let _ = ppu.mem_read(mut cart, addr)
+    } else if phase == 4 {
+        ppu.bus_addr = sprite_pattern_addr(ppu, slot)
+    } else if phase == 6 {
+        ppu.bus_addr = sprite_pattern_addr(ppu, slot) + 8
+    } else if phase == 5 || phase == 7 {
+        let addr = sprite_pattern_addr(ppu, slot)
+        if slot < ppu.spr_count {
+            let base = i * 4
+            let attr = ppu.sec_oam[base + 2]
+            let x = ppu.sec_oam[base + 3]
+            if phase == 5 {
+                ppu.spr_lo[i] = ppu.mem_read(mut cart, addr)
+                ppu.spr_attr[i] = attr
+                ppu.spr_x[i] = x
+            } else {
+                ppu.spr_hi[i] = ppu.mem_read(mut cart, addr + 8)
+            }
+        } else {
+            // Empty slots still fetch tile $FF, which is what clocks MMC3 A12.
+            if phase == 5 {
+                let _ = ppu.mem_read(mut cart, addr)
+                ppu.spr_lo[i] = 0
+                ppu.spr_attr[i] = 0
+                ppu.spr_x[i] = 0xFF
+            } else {
+                let _ = ppu.mem_read(mut cart, addr + 8)
+                ppu.spr_hi[i] = 0
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn record_tile(mut ppu: Ppu) {
+    if ppu.scanline >= 240 || ppu.dot == 0 || ppu.dot > 256 {
+        return
+    }
+    let x = ppu.dot - 1
+    let y = ppu.scanline
+    let phase = x & 7
+    if phase == 4 && (y & 7) == 4 {
+        let idx = (y.to_u64() >> 3) * 32 + (x.to_u64() >> 3)
+        if (ppu.mask & 0x08) == 0 {
+            ppu.tile_fb[idx] = -1
+        } else {
+            let tile = if (phase + ppu.fine_x.to_u16()) < 8 {
+                ppu.nt_cur
+            } else {
+                ppu.nt_next
+            }
+            ppu.tile_fb[idx] = tile.to_i16()
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Ppu.step(mut ppu: Ppu, mut cart: Cart) {
+    let visible = ppu.scanline < 240
+    let pre = ppu.scanline == 261
+    let render_line = visible || pre
+    if visible && ppu.dot == 1 {
+        ppu.scanline_emph[ppu.scanline.to_u64()] = (ppu.mask >> 5) & 7
+    }
+    if visible && ppu.dot >= 1 && ppu.dot <= 256 {
+        emit_pixel(mut ppu)
+        record_tile(mut ppu)
+    }
+    if render_line && ppu.rendering() {
+        if (ppu.dot >= 1 && ppu.dot <= 256) || (ppu.dot >= 321 && ppu.dot <= 336) {
+            shift_bg(mut ppu)
+            let phase = ((ppu.dot - 1) & 7).to_u8()
+            fetch_bg(mut ppu, mut cart, phase)
+            if phase == 7 {
+                reload_shift(mut ppu)
+                inc_x(mut ppu)
+            }
+        }
+        if ppu.dot == 256 {
+            inc_y(mut ppu)
+        }
+        if ppu.dot == 257 {
+            copy_x(mut ppu)
+            eval_sprites(mut ppu)
+        }
+        if ppu.dot >= 257 && ppu.dot <= 320 {
+            let off = ppu.dot - 257
+            fetch_sprite_step(mut ppu, mut cart, (off >> 3).to_u8(), (off & 7).to_u8())
+        }
+        if pre && ppu.dot >= 280 && ppu.dot <= 304 {
+            copy_y(mut ppu)
+        }
+        if ppu.dot == 337 || ppu.dot == 339 {
+            let addr = 0x2000 | (ppu.v & 0x0FFF)
+            let _ = ppu.mem_read(mut cart, addr)
+        }
+    }
+    if ppu.scanline == 241 && ppu.dot == 1 {
+        if !ppu.suppress_vbl {
+            ppu.status |= 0x80
+        }
+        ppu.suppress_vbl = false
+        ppu.frame += 1
+    }
+    if ppu.scanline == 241 && ppu.dot == 1 && (ppu.status & 0x80) != 0 {
+        ppu.vbl_nmi = true
+        if (ppu.ctrl & 0x80) != 0 {
+            ppu.nmi_edge = true
+        }
+    }
+    if ppu.scanline == 260 && ppu.dot == 339 {
+        // $2000 sees vblank end before $2002 returns it cleared.
+        ppu.vbl_nmi = false
+    }
+    if pre && ppu.dot == 1 {
+        ppu.status &= 0x1F
+        ppu.vbl_nmi = false
+        let i: u64 = 0
+        while i < 960 {
+            ppu.bg_tile_nonempty[i] = 0
+            i += 1
+        }
+    }
+    // MMC3 watches the PPU address bus. When rendering is off the bus follows v;
+    // fetches already stored their address in bus_addr. The A12 low-pass filter
+    // requires A12 to stay low for 12 dots (4 M2 cycles) so neither the 4-dot
+    // NT/AT gaps nor the 10-dot scanline wrap (dots 337..5 with BG at $1000)
+    // trigger false clocks, while keeping Cart.ppu_a12's 3-cycle API intact.
+    if cart.state is .Mmc3 { a12: prev_a12, .. } {
+        if !(render_line && ppu.rendering()) {
+            ppu.bus_addr = ppu.v & 0x3FFF
+        }
+        let a12 = (ppu.bus_addr & 0x1000) != 0
+        if a12 {
+            ppu.a12_div = 0
+            if !prev_a12 {
+                cart.ppu_a12(ppu.bus_addr)
+            }
+        } else {
+            if ppu.a12_div < 12 {
+                ppu.a12_div += 1
+            }
+            if ppu.a12_div == 1 || ppu.a12_div == 6 || ppu.a12_div == 12 {
+                cart.ppu_a12(ppu.bus_addr)
+            }
+        }
+    }
+    if pre && ppu.dot == 336 {
+        ppu.skip_render = ppu.rendering()
+    }
+    // advance
+    let next_dot = ppu.dot + 1
+    let next_line = ppu.scanline
+    if ppu.odd && ppu.skip_render && pre && ppu.dot == 339 {
+        next_dot = 0
+        next_line = 0
+        ppu.odd = !ppu.odd
+    } else if next_dot > 340 {
+        next_dot = 0
+        next_line += 1
+        if next_line > 261 {
+            next_line = 0
+            ppu.odd = !ppu.odd
+        }
+    }
+    ppu.dot = next_dot
+    ppu.scanline = next_line
+}
+
+pub fn Ppu.take_nmi(mut ppu: Ppu) -> bool {
+    if ppu.nmi_edge {
+        ppu.nmi_edge = false
+        true
+    } else {
+        false
+    }
+}

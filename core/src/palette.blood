@@ -1,0 +1,123 @@
+namespace nes
+
+// 64 NES colors as RGB, from kit/palette.txt.
+const PALETTE: [u8; 192] = [
+    0x54, 0x54, 0x54, 0x00, 0x1E, 0x74, 0x08, 0x10, 0x90, 0x30, 0x00, 0x88,
+    0x44, 0x00, 0x64, 0x5C, 0x00, 0x30, 0x54, 0x04, 0x00, 0x3C, 0x18, 0x00,
+    0x20, 0x2A, 0x00, 0x08, 0x3A, 0x00, 0x00, 0x40, 0x00, 0x00, 0x3C, 0x00,
+    0x00, 0x32, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x98, 0x96, 0x98, 0x08, 0x4C, 0xC4, 0x30, 0x32, 0xEC, 0x5C, 0x1E, 0xE4,
+    0x88, 0x14, 0xB0, 0xA0, 0x14, 0x64, 0x98, 0x22, 0x20, 0x78, 0x3C, 0x00,
+    0x54, 0x5A, 0x00, 0x28, 0x72, 0x00, 0x08, 0x7C, 0x00, 0x00, 0x76, 0x28,
+    0x00, 0x66, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xEC, 0xEE, 0xEC, 0x4C, 0x9A, 0xEC, 0x78, 0x7C, 0xEC, 0xB0, 0x62, 0xEC,
+    0xE4, 0x54, 0xEC, 0xEC, 0x58, 0xB4, 0xEC, 0x6A, 0x64, 0xD4, 0x88, 0x20,
+    0xA0, 0xAA, 0x00, 0x74, 0xC4, 0x00, 0x4C, 0xD0, 0x20, 0x38, 0xCC, 0x6C,
+    0x38, 0xB4, 0xCC, 0x3C, 0x3C, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xEC, 0xEE, 0xEC, 0xA8, 0xCC, 0xEC, 0xBC, 0xBC, 0xEC, 0xD4, 0xB2, 0xEC,
+    0xEC, 0xAE, 0xEC, 0xEC, 0xAE, 0xD4, 0xEC, 0xB4, 0xB0, 0xE4, 0xC4, 0x90,
+    0xCC, 0xD2, 0x78, 0xB4, 0xDE, 0x78, 0xA8, 0xE2, 0x90, 0x98, 0xE2, 0xB4,
+    0xA0, 0xD6, 0xE4, 0xA0, 0xA2, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+pub struct PaletteError {
+    pub message: str
+}
+
+pub fn default_palette() -> Vec<u8> {
+    let out = Vec.with_capacity(192)
+    for b in PALETTE {
+        out.push(b)
+    }
+    out
+}
+
+priv fn hex_nib(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn parse_palette(bytes: [u8]) -> Vec<u8> fails { PaletteError } {
+    if bytes.len() == 192 {
+        return bytes.to_vec()
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail PaletteError { message: "palette must be 192 raw bytes or 64 hex RRGGBB lines" },
+    }
+    let out = Vec.with_capacity(192)
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || std.text.starts_with(line, "//") {
+            continue
+        }
+        let body: [u8] = if std.text.starts_with(line, "#") {
+            line[1..]
+        } else {
+            line
+        }
+        // Allow trailing inline comments after whitespace.
+        let tok: [u8] = body
+        if body.len() > 6 && (body[6] == ' ' || body[6] == '\t' || body[6] == '#') {
+            tok = body[..6]
+        }
+        if tok.len() != 6 {
+            fail PaletteError { message: "each palette text line must have 6 hex digits (RRGGBB)" }
+        }
+        if out.len() >= 192 {
+            fail PaletteError { message: "palette text has more than 64 entries" }
+        }
+        let i: u64 = 0
+        while i < 6 {
+            let hi = hex_nib(tok[i]) ?? fail PaletteError { message: "invalid hex digit in palette file" }
+            let lo = hex_nib(tok[i + 1]) ?? fail PaletteError { message: "invalid hex digit in palette file" }
+            out.push((hi << 4) | lo)
+            i += 2
+        }
+    }
+    if out.len() != 192 {
+        fail PaletteError { message: "palette must contain exactly 64 colors" }
+    }
+    out
+}
+
+priv fn dim(v: u8) -> u8 {
+    ((v.to_u16() * 3) >> 2).to_u8()
+}
+
+pub fn frame_rgb_with(fb: [u8], scanline_emph: [u8], palette: [u8]) -> Vec<u8> {
+    let out = Vec.filled(256 * 240 * 3, 0)
+    let pal: [u8] = if palette.len() == 192 { palette } else { PALETTE }
+    let has_emph = scanline_emph.len() >= 240
+    for y in 0u64..240 {
+        let emph: u8 = if has_emph { scanline_emph[y] & 7 } else { 0 }
+        let att_r = emph == 7 || (emph != 0 && (emph & 1) == 0)
+        let att_g = emph == 7 || (emph != 0 && (emph & 2) == 0)
+        let att_b = emph == 7 || (emph != 0 && (emph & 4) == 0)
+        let row = y * 256
+        for x in 0u64..256 {
+            let i = row + x
+            let c = (fb[i] & 0x3F).to_u64() * 3
+            let r = pal[c]
+            let g = pal[c + 1]
+            let b = pal[c + 2]
+            out[i * 3] = if att_r { dim(r) } else { r }
+            out[i * 3 + 1] = if att_g { dim(g) } else { g }
+            out[i * 3 + 2] = if att_b { dim(b) } else { b }
+        }
+    }
+    out
+}
+
+pub fn frame_rgb(fb: [u8]) -> Vec<u8> {
+    let no_emph: [u8; 0] = []
+    frame_rgb_with(fb, no_emph, PALETTE)
+}

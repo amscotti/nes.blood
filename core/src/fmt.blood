@@ -1,0 +1,90 @@
+namespace nes
+
+pub fn hex8(v: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_hex(v.to_u64(), 2, .Upper)
+    out.into_str() ?? "00"
+}
+
+pub fn hex16(v: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_hex(v.to_u64(), 4, .Upper)
+    out.into_str() ?? "0000"
+}
+
+pub fn hex32(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_hex(v.to_u64(), 8, .Lower)
+    out.into_str() ?? "00000000"
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in s.len()..width {
+        out.push_byte(' ')
+    }
+    out.into_str() ?? s.clone()
+}
+
+pub fn pad_left_num(n: i64, width: u64) -> str {
+    let num = std.bytes.Bytes.with_capacity(21)
+    num.push_i64(n)
+    let need = if num.len() < width { width - num.len() } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(need + num.len())
+    for _ in 0u64..need {
+        out.push_byte(' ')
+    }
+    out.push_bytes(num)
+    out.into_str() ?? ""
+}
+
+pub fn parse_hex_u16(s: str) -> u16 fails { std.Malformed } {
+    let t = s.trim()
+    if t.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    let bytes: [u8] = t
+    let v: u32 = 0
+    for b in bytes {
+        let nibble = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+        v = (v << 4) | nibble.to_u32()
+        if v > 0xFFFF {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    v.to_u16()
+}
+
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Upper)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}

@@ -1,0 +1,704 @@
+namespace nes
+
+@derive(Copy)
+pub struct Pulse {
+    pub enabled: bool
+    pub duty: u8
+    pub halt: bool
+    pub constant: bool
+    pub volume: u8
+    pub timer: u16
+    pub timer_cur: u16
+    pub seq: u8
+    pub length: u8
+    pub sweep_enable: bool
+    pub sweep_period: u8
+    pub sweep_negate: bool
+    pub sweep_shift: u8
+    pub sweep_reload: bool
+    pub sweep_div: u8
+    pub envelope_start: bool
+    pub envelope_div: u8
+    pub envelope_decay: u8
+    pub ones: bool
+}
+
+@derive(Copy)
+pub struct Triangle {
+    pub enabled: bool
+    pub control: bool
+    pub linear_reload_value: u8
+    pub linear: u8
+    pub linear_reload: bool
+    pub timer: u16
+    pub timer_cur: u16
+    pub seq: u8
+    pub length: u8
+}
+
+@derive(Copy)
+pub struct Noise {
+    pub enabled: bool
+    pub halt: bool
+    pub constant: bool
+    pub volume: u8
+    pub mode: bool
+    pub period: u8
+    pub timer_cur: u16
+    pub shift: u16
+    pub length: u8
+    pub envelope_start: bool
+    pub envelope_div: u8
+    pub envelope_decay: u8
+}
+
+@derive(Copy)
+pub struct Dmc {
+    pub enabled: bool
+    pub irq_enable: bool
+    pub loop_flag: bool
+    pub rate: u8
+    pub timer_cur: u16
+    pub output: u8
+    pub sample_addr: u16
+    pub sample_len: u16
+    pub addr: u16
+    pub bytes_left: u16
+    pub shift: u8
+    pub bits: u8
+    pub buffer: u8
+    pub buffer_full: bool
+    pub silence: bool
+    pub irq: bool
+    pub dma_pending: bool
+}
+
+pub struct Apu {
+    pub pulse1: Pulse
+    pub pulse2: Pulse
+    pub triangle: Triangle
+    pub noise: Noise
+    pub dmc: Dmc
+    pub frame_mode: u8
+    pub frame_irq_inhibit: bool
+    pub frame_irq: bool
+    pub frame_cycle: u16
+    pub frame_reset_delay: u8
+    pub frame_pending_mode: u8
+    pub put_cycle: bool
+    pub cycle: u64
+    pub sample_acc: u32
+    pub hpf_prev_in: f64
+    pub hpf_prev_out: f64
+    pub capture: bool
+    pub samples: Vec<i16>
+}
+
+const PULSE_LUT: [f64; 31] = [
+    0.0000000000, 0.0116091395, 0.0229394813, 0.0340009492, 0.0448030019,
+    0.0553546592, 0.0656645280, 0.0757408246, 0.0855913978, 0.0952237483,
+    0.1046450482, 0.1138621586, 0.1228816467, 0.1317098006, 0.1403526448,
+    0.1488159535, 0.1571052632, 0.1652258852, 0.1731829170, 0.1809812525,
+    0.1886255924, 0.1961204537, 0.2034701782, 0.2106789413, 0.2177507599,
+    0.2246894994, 0.2314988814, 0.2381824898, 0.2447437775, 0.2511860718,
+    0.2575125809,
+]
+
+const TND_LUT: [f64; 203] = [
+    0.0000000000, 0.0066998240, 0.0133450202, 0.0199362540, 0.0264741801,
+    0.0329594426, 0.0393926752, 0.0457745016, 0.0521055354, 0.0583863808,
+    0.0646176320, 0.0707998742, 0.0769336833, 0.0830196262, 0.0890582611,
+    0.0950501374, 0.1009957962, 0.1068957701, 0.1127505836, 0.1185607534,
+    0.1243267880, 0.1300491884, 0.1357284481, 0.1413650531, 0.1469594822,
+    0.1525122069, 0.1580236919, 0.1634943949, 0.1689247669, 0.1743152521,
+    0.1796662886, 0.1849783076, 0.1902517345, 0.1954869883, 0.2006844820,
+    0.2058446225, 0.2109678112, 0.2160544436, 0.2211049095, 0.2261195933,
+    0.2310988739, 0.2360431250, 0.2409527148, 0.2458280066, 0.2506693585,
+    0.2554771237, 0.2602516506, 0.2649932826, 0.2697023585, 0.2743792124,
+    0.2790241740, 0.2836375684, 0.2882197162, 0.2927709339, 0.2972915335,
+    0.3017818231, 0.3062421063, 0.3106726831, 0.3150738491, 0.3194458963,
+    0.3237891127, 0.3281037826, 0.3323901864, 0.3366486010, 0.3408792997,
+    0.3450825521, 0.3492586246, 0.3534077798, 0.3575302772, 0.3616263729,
+    0.3656963197, 0.3697403672, 0.3737587618, 0.3777517468, 0.3817195625,
+    0.3856624462, 0.3895806320, 0.3934743514, 0.3973438327, 0.4011893016,
+    0.4050109809, 0.4088090906, 0.4125838483, 0.4163354684, 0.4200641633,
+    0.4237701423, 0.4274536123, 0.4311147779, 0.4347538410, 0.4383710012,
+    0.4419664556, 0.4455403991, 0.4490930239, 0.4526245205, 0.4561350766,
+    0.4596248781, 0.4630941083, 0.4665429487, 0.4699715784, 0.4733801747,
+    0.4767689126, 0.4801379651, 0.4834875033, 0.4868176962, 0.4901287109,
+    0.4934207126, 0.4966938647, 0.4999483285, 0.5031842637, 0.5064018280,
+    0.5096011775, 0.5127824663, 0.5159458471, 0.5190914704, 0.5222194856,
+    0.5253300399, 0.5284232792, 0.5314993477, 0.5345583880, 0.5376005410,
+    0.5406259462, 0.5436347416, 0.5466270634, 0.5496030468, 0.5525628250,
+    0.5555065302, 0.5584342928, 0.5613462421, 0.5642425059, 0.5671232104,
+    0.5699884808, 0.5728384408, 0.5756732127, 0.5784929177, 0.5812976755,
+    0.5840876047, 0.5868628226, 0.5896234453, 0.5923695875, 0.5951013628,
+    0.5978188839, 0.6005222618, 0.6032116068, 0.6058870279, 0.6085486328,
+    0.6111965284, 0.6138308202, 0.6164516129, 0.6190590099, 0.6216531138,
+    0.6242340258, 0.6268018464, 0.6293566748, 0.6318986096, 0.6344277480,
+    0.6369441864, 0.6394480202, 0.6419393440, 0.6444182511, 0.6468848343,
+    0.6493391852, 0.6517813945, 0.6542115522, 0.6566297472, 0.6590360677,
+    0.6614306008, 0.6638134330, 0.6661846499, 0.6685443361, 0.6708925756,
+    0.6732294515, 0.6755550460, 0.6778694406, 0.6801727161, 0.6824649524,
+    0.6847462287, 0.6870166233, 0.6892762140, 0.6915250777, 0.6937632906,
+    0.6959909282, 0.6982080652, 0.7004147758, 0.7026111333, 0.7047972103,
+    0.7069730790, 0.7091388106, 0.7112944758, 0.7134401447, 0.7155758866,
+    0.7177017702, 0.7198178636, 0.7219242344, 0.7240209494, 0.7261080747,
+    0.7281856762, 0.7302538187, 0.7323125667, 0.7343619842, 0.7364021343,
+    0.7384330799, 0.7404548831, 0.7424676054,
+]
+
+const LENGTH: [u8; 32] = [
+    10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
+    12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30,
+]
+
+const DUTY: [u8; 32] = [
+    0, 1, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 0, 0, 0,
+    1, 0, 0, 1, 1, 1, 1, 1,
+]
+
+const TRI: [u8; 32] = [
+    15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
+const NOISE_PERIOD: [u16; 16] = [
+    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
+]
+
+const DMC_RATE: [u16; 16] = [
+    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
+]
+
+priv fn pulse_new(ones: bool) -> Pulse {
+    Pulse {
+        enabled: false,
+        duty: 0,
+        halt: false,
+        constant: false,
+        volume: 0,
+        timer: 0,
+        timer_cur: 0,
+        seq: 0,
+        length: 0,
+        sweep_enable: false,
+        sweep_period: 0,
+        sweep_negate: false,
+        sweep_shift: 0,
+        sweep_reload: false,
+        sweep_div: 0,
+        envelope_start: false,
+        envelope_div: 0,
+        envelope_decay: 0,
+        ones,
+    }
+}
+
+pub fn Apu.power_on() -> Apu {
+    Apu {
+        pulse1: pulse_new(true),
+        pulse2: pulse_new(false),
+        triangle: Triangle {
+            enabled: false,
+            control: false,
+            linear_reload_value: 0,
+            linear: 0,
+            linear_reload: false,
+            timer: 0,
+            timer_cur: 0,
+            seq: 0,
+            length: 0,
+        },
+        noise: Noise {
+            enabled: false,
+            halt: false,
+            constant: false,
+            volume: 0,
+            mode: false,
+            period: 0,
+            timer_cur: 0,
+            shift: 1,
+            length: 0,
+            envelope_start: false,
+            envelope_div: 0,
+            envelope_decay: 0,
+        },
+        dmc: Dmc {
+            enabled: false,
+            irq_enable: false,
+            loop_flag: false,
+            rate: 0,
+            timer_cur: 428,
+            output: 0,
+            sample_addr: 0xC000,
+            sample_len: 1,
+            addr: 0xC000,
+            bytes_left: 0,
+            shift: 0,
+            bits: 8,
+            buffer: 0,
+            buffer_full: false,
+            silence: true,
+            irq: false,
+            dma_pending: false,
+        },
+        frame_mode: 0,
+        frame_irq_inhibit: false,
+        frame_irq: false,
+        frame_cycle: 0,
+        frame_reset_delay: 0,
+        frame_pending_mode: 0,
+        put_cycle: true,
+        cycle: 0,
+        sample_acc: 0,
+        hpf_prev_in: 0.0,
+        hpf_prev_out: 0.0,
+        capture: false,
+        samples: [],
+    }
+}
+
+@overflow(wrap)
+priv fn pulse_target(p: Pulse) -> u16 {
+    let change = p.timer >> p.sweep_shift
+    if p.sweep_negate {
+        if p.ones {
+            p.timer - change - 1
+        } else {
+            p.timer - change
+        }
+    } else {
+        p.timer + change
+    }
+}
+
+priv fn pulse_muted(p: Pulse) -> bool {
+    p.timer < 8 || (!p.sweep_negate && pulse_target(p) > 0x7FF)
+}
+
+@overflow(wrap)
+priv fn clock_envelope_pulse(mut p: Pulse) {
+    if p.envelope_start {
+        p.envelope_start = false
+        p.envelope_decay = 15
+        p.envelope_div = p.volume
+    } else if p.envelope_div > 0 {
+        p.envelope_div -= 1
+    } else {
+        p.envelope_div = p.volume
+        if p.envelope_decay > 0 {
+            p.envelope_decay -= 1
+        } else if p.halt {
+            p.envelope_decay = 15
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn clock_envelope_noise(mut n: Noise) {
+    if n.envelope_start {
+        n.envelope_start = false
+        n.envelope_decay = 15
+        n.envelope_div = n.volume
+    } else if n.envelope_div > 0 {
+        n.envelope_div -= 1
+    } else {
+        n.envelope_div = n.volume
+        if n.envelope_decay > 0 {
+            n.envelope_decay -= 1
+        } else if n.halt {
+            n.envelope_decay = 15
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn clock_sweep(mut p: Pulse) {
+    if p.sweep_div == 0 && p.sweep_enable && p.sweep_shift > 0 && !pulse_muted(p) {
+        p.timer = pulse_target(p)
+    }
+    if p.sweep_div == 0 || p.sweep_reload {
+        p.sweep_div = p.sweep_period
+        p.sweep_reload = false
+    } else {
+        p.sweep_div -= 1
+    }
+}
+
+@overflow(wrap)
+priv fn quarter(mut apu: Apu) {
+    clock_envelope_pulse(mut apu.pulse1)
+    clock_envelope_pulse(mut apu.pulse2)
+    clock_envelope_noise(mut apu.noise)
+    if apu.triangle.linear_reload {
+        apu.triangle.linear = apu.triangle.linear_reload_value
+    } else if apu.triangle.linear > 0 {
+        apu.triangle.linear -= 1
+    }
+    if !apu.triangle.control {
+        apu.triangle.linear_reload = false
+    }
+}
+
+@overflow(wrap)
+priv fn half(mut apu: Apu) {
+    if !apu.pulse1.halt && apu.pulse1.length > 0 {
+        apu.pulse1.length -= 1
+    }
+    if !apu.pulse2.halt && apu.pulse2.length > 0 {
+        apu.pulse2.length -= 1
+    }
+    if !apu.triangle.control && apu.triangle.length > 0 {
+        apu.triangle.length -= 1
+    }
+    if !apu.noise.halt && apu.noise.length > 0 {
+        apu.noise.length -= 1
+    }
+    clock_sweep(mut apu.pulse1)
+    clock_sweep(mut apu.pulse2)
+}
+
+@overflow(wrap)
+pub fn Apu.write(mut apu: Apu, addr: u16, value: u8) {
+    match addr {
+        0x4000 => {
+            apu.pulse1.duty = value >> 6
+            apu.pulse1.halt = (value & 0x20) != 0
+            apu.pulse1.constant = (value & 0x10) != 0
+            apu.pulse1.volume = value & 0x0F
+        }
+        0x4001 => {
+            apu.pulse1.sweep_enable = (value & 0x80) != 0
+            apu.pulse1.sweep_period = (value >> 4) & 7
+            apu.pulse1.sweep_negate = (value & 0x08) != 0
+            apu.pulse1.sweep_shift = value & 7
+            apu.pulse1.sweep_reload = true
+        }
+        0x4002 => { apu.pulse1.timer = (apu.pulse1.timer & 0xFF00) | value.to_u16() }
+        0x4003 => {
+            apu.pulse1.timer = (apu.pulse1.timer & 0x00FF) | (((value & 7).to_u16()) << 8)
+            if apu.pulse1.enabled {
+                apu.pulse1.length = LENGTH[(value >> 3).to_u64()]
+            }
+            apu.pulse1.seq = 0
+            apu.pulse1.envelope_start = true
+        }
+        0x4004 => {
+            apu.pulse2.duty = value >> 6
+            apu.pulse2.halt = (value & 0x20) != 0
+            apu.pulse2.constant = (value & 0x10) != 0
+            apu.pulse2.volume = value & 0x0F
+        }
+        0x4005 => {
+            apu.pulse2.sweep_enable = (value & 0x80) != 0
+            apu.pulse2.sweep_period = (value >> 4) & 7
+            apu.pulse2.sweep_negate = (value & 0x08) != 0
+            apu.pulse2.sweep_shift = value & 7
+            apu.pulse2.sweep_reload = true
+        }
+        0x4006 => { apu.pulse2.timer = (apu.pulse2.timer & 0xFF00) | value.to_u16() }
+        0x4007 => {
+            apu.pulse2.timer = (apu.pulse2.timer & 0x00FF) | (((value & 7).to_u16()) << 8)
+            if apu.pulse2.enabled {
+                apu.pulse2.length = LENGTH[(value >> 3).to_u64()]
+            }
+            apu.pulse2.seq = 0
+            apu.pulse2.envelope_start = true
+        }
+        0x4008 => {
+            apu.triangle.control = (value & 0x80) != 0
+            apu.triangle.linear_reload_value = value & 0x7F
+        }
+        0x400A => { apu.triangle.timer = (apu.triangle.timer & 0xFF00) | value.to_u16() }
+        0x400B => {
+            apu.triangle.timer = (apu.triangle.timer & 0x00FF) | (((value & 7).to_u16()) << 8)
+            if apu.triangle.enabled {
+                apu.triangle.length = LENGTH[(value >> 3).to_u64()]
+            }
+            apu.triangle.linear_reload = true
+        }
+        0x400C => {
+            apu.noise.halt = (value & 0x20) != 0
+            apu.noise.constant = (value & 0x10) != 0
+            apu.noise.volume = value & 0x0F
+        }
+        0x400E => {
+            apu.noise.mode = (value & 0x80) != 0
+            apu.noise.period = value & 0x0F
+        }
+        0x400F => {
+            if apu.noise.enabled {
+                apu.noise.length = LENGTH[(value >> 3).to_u64()]
+            }
+            apu.noise.envelope_start = true
+        }
+        0x4010 => {
+            apu.dmc.irq_enable = (value & 0x80) != 0
+            apu.dmc.loop_flag = (value & 0x40) != 0
+            apu.dmc.rate = value & 0x0F
+            if !apu.dmc.irq_enable {
+                apu.dmc.irq = false
+            }
+        }
+        0x4011 => { apu.dmc.output = value & 0x7F }
+        0x4012 => { apu.dmc.sample_addr = 0xC000 | ((value.to_u16()) << 6) }
+        0x4013 => { apu.dmc.sample_len = ((value.to_u16()) << 4) | 1 }
+        0x4015 => {
+            apu.pulse1.enabled = (value & 1) != 0
+            apu.pulse2.enabled = (value & 2) != 0
+            apu.triangle.enabled = (value & 4) != 0
+            apu.noise.enabled = (value & 8) != 0
+            if !apu.pulse1.enabled { apu.pulse1.length = 0 }
+            if !apu.pulse2.enabled { apu.pulse2.length = 0 }
+            if !apu.triangle.enabled { apu.triangle.length = 0 }
+            if !apu.noise.enabled { apu.noise.length = 0 }
+            apu.dmc.enabled = (value & 0x10) != 0
+            if !apu.dmc.enabled {
+                apu.dmc.bytes_left = 0
+            } else if apu.dmc.bytes_left == 0 {
+                apu.dmc.addr = apu.dmc.sample_addr
+                apu.dmc.bytes_left = apu.dmc.sample_len
+            }
+            if apu.dmc.enabled && !apu.dmc.buffer_full && apu.dmc.bytes_left > 0 {
+                apu.dmc.dma_pending = true
+            }
+            apu.dmc.irq = false
+        }
+        0x4017 => {
+            apu.frame_pending_mode = value >> 7
+            apu.frame_irq_inhibit = (value & 0x40) != 0
+            if apu.frame_irq_inhibit {
+                apu.frame_irq = false
+            }
+            // Reset lands 3 CPU cycles after a write on an APU put cycle, and 4
+            // cycles after a write between APU cycles.
+            apu.frame_reset_delay = if apu.put_cycle { 3 } else { 4 }
+        }
+        _ => (),
+    }
+}
+
+pub fn Apu.read_status(mut apu: Apu) -> u8 {
+    let v: u8 = 0
+    if apu.pulse1.length > 0 { v |= 1 }
+    if apu.pulse2.length > 0 { v |= 2 }
+    if apu.triangle.length > 0 { v |= 4 }
+    if apu.noise.length > 0 { v |= 8 }
+    if apu.dmc.bytes_left > 0 { v |= 0x10 }
+    if apu.frame_irq { v |= 0x40 }
+    if apu.dmc.irq { v |= 0x80 }
+    apu.frame_irq = false
+    v
+}
+
+@overflow(wrap)
+priv fn pulse_out(p: Pulse) -> u8 {
+    if !p.enabled || p.length == 0 || pulse_muted(p) {
+        return 0
+    }
+    let bit = DUTY[(p.duty.to_u64() * 8) + p.seq.to_u64()]
+    if bit == 0 {
+        0
+    } else if p.constant {
+        p.volume
+    } else {
+        p.envelope_decay
+    }
+}
+
+priv fn tri_out(t: Triangle) -> u8 {
+    TRI[t.seq.to_u64()]
+}
+
+priv fn noise_out(n: Noise) -> u8 {
+    if !n.enabled || n.length == 0 || (n.shift & 1) != 0 {
+        return 0
+    }
+    if n.constant { n.volume } else { n.envelope_decay }
+}
+
+priv fn mix(mut apu: Apu) -> i16 {
+    let p_idx = pulse_out(apu.pulse1).to_u64() + pulse_out(apu.pulse2).to_u64()
+    let t = tri_out(apu.triangle).to_u64()
+    let n = noise_out(apu.noise).to_u64()
+    let d = apu.dmc.output.to_u64()
+    let tnd_idx = 3 * t + 2 * n + d
+    let x = PULSE_LUT[p_idx] + TND_LUT[tnd_idx]
+    let y = 0.995 * (apu.hpf_prev_out + x - apu.hpf_prev_in)
+    apu.hpf_prev_in = x
+    apu.hpf_prev_out = y
+    let v = (y * 56000.0).to_i32()
+    std.num.clamp(v, -32768, 32767).to_i16()
+}
+
+@overflow(wrap)
+pub fn Apu.step(mut apu: Apu) {
+    // CPU cycle. The $4017 reset is delayed, and the previous sequence keeps
+    // running until that delay expires.
+    let reset_now = false
+    if apu.frame_reset_delay > 0 {
+        apu.frame_reset_delay -= 1
+        if apu.frame_reset_delay == 0 {
+            apu.frame_mode = apu.frame_pending_mode
+            apu.frame_cycle = 0
+            reset_now = true
+            if apu.frame_mode == 1 {
+                quarter(mut apu)
+                half(mut apu)
+            }
+        }
+    }
+    apu.cycle += 1
+    // pulse timers every 2 CPU cycles
+    if (apu.cycle & 1) == 0 {
+        if apu.pulse1.timer_cur == 0 {
+            apu.pulse1.timer_cur = apu.pulse1.timer
+            apu.pulse1.seq = (apu.pulse1.seq + 1) & 7
+        } else {
+            apu.pulse1.timer_cur -= 1
+        }
+        if apu.pulse2.timer_cur == 0 {
+            apu.pulse2.timer_cur = apu.pulse2.timer
+            apu.pulse2.seq = (apu.pulse2.seq + 1) & 7
+        } else {
+            apu.pulse2.timer_cur -= 1
+        }
+    }
+    // Noise timer period is in CPU cycles
+    if apu.noise.timer_cur == 0 {
+        apu.noise.timer_cur = NOISE_PERIOD[apu.noise.period.to_u64()]
+        let bit = if apu.noise.mode { 6 } else { 1 }
+        let fb = (apu.noise.shift & 1) ^ ((apu.noise.shift >> bit) & 1)
+        apu.noise.shift = (apu.noise.shift >> 1) | (fb << 14)
+    } else {
+        apu.noise.timer_cur -= 1
+    }
+    if apu.triangle.timer_cur == 0 {
+        apu.triangle.timer_cur = apu.triangle.timer
+        if apu.triangle.length > 0 && apu.triangle.linear > 0 {
+            apu.triangle.seq = (apu.triangle.seq + 1) & 31
+        }
+    } else {
+        apu.triangle.timer_cur -= 1
+    }
+    // DMC timer in CPU cycles. The period is the full rate, so the divider
+    // counts that many cycles between output clocks.
+    if apu.dmc.timer_cur > 0 {
+        apu.dmc.timer_cur -= 1
+    }
+    if apu.dmc.timer_cur == 0 {
+        apu.dmc.timer_cur = DMC_RATE[apu.dmc.rate.to_u64()]
+        if !apu.dmc.silence {
+            if (apu.dmc.shift & 1) != 0 {
+                if apu.dmc.output <= 125 {
+                    apu.dmc.output += 2
+                }
+            } else if apu.dmc.output >= 2 {
+                apu.dmc.output -= 2
+            }
+            apu.dmc.shift >>= 1
+        }
+        if apu.dmc.bits > 0 {
+            apu.dmc.bits -= 1
+        }
+        if apu.dmc.bits == 0 {
+            apu.dmc.bits = 8
+            if apu.dmc.buffer_full {
+                apu.dmc.silence = false
+                apu.dmc.shift = apu.dmc.buffer
+                apu.dmc.buffer_full = false
+            } else {
+                apu.dmc.silence = true
+            }
+        }
+    }
+    if !apu.dmc.buffer_full && apu.dmc.bytes_left > 0 {
+        apu.dmc.dma_pending = true
+    }
+    // frame counter, ~ every CPU cycle; NTSC steps
+    if !reset_now {
+        apu.frame_cycle += 1
+    }
+    if apu.frame_mode == 0 {
+        if apu.frame_cycle == 7458 {
+            quarter(mut apu)
+        } else if apu.frame_cycle == 14914 {
+            quarter(mut apu)
+            half(mut apu)
+        } else if apu.frame_cycle == 22372 {
+            quarter(mut apu)
+        } else if apu.frame_cycle == 29829 {
+            if !apu.frame_irq_inhibit {
+                apu.frame_irq = true
+            }
+        } else if apu.frame_cycle == 29830 {
+            quarter(mut apu)
+            half(mut apu)
+            if !apu.frame_irq_inhibit {
+                apu.frame_irq = true
+            }
+        } else if apu.frame_cycle >= 29831 {
+            if !apu.frame_irq_inhibit {
+                apu.frame_irq = true
+            }
+            apu.frame_cycle = 1
+        }
+    } else {
+        if apu.frame_cycle == 7458 {
+            quarter(mut apu)
+        } else if apu.frame_cycle == 14914 {
+            quarter(mut apu)
+            half(mut apu)
+        } else if apu.frame_cycle == 22372 {
+            quarter(mut apu)
+        } else if apu.frame_cycle == 37282 {
+            quarter(mut apu)
+            half(mut apu)
+        } else if apu.frame_cycle >= 37283 {
+            apu.frame_cycle = 1
+        }
+    }
+    // 48 kHz sample: CPU 1789773 Hz
+    apu.sample_acc += 48000
+    if apu.sample_acc >= 1_789_773 {
+        apu.sample_acc -= 1_789_773
+        let sample = mix(mut apu)
+        if apu.capture {
+            apu.samples.push(sample)
+        }
+    }
+    apu.put_cycle = !apu.put_cycle
+}
+
+@overflow(wrap)
+pub fn Apu.dmc_fill(mut apu: Apu, value: u8) {
+    apu.dmc.buffer = value
+    apu.dmc.buffer_full = true
+    apu.dmc.dma_pending = false
+    // A stop can land while a fetch is already in flight. That late byte must
+    // not reload a looping sample or the channel starts again.
+    if !apu.dmc.enabled || apu.dmc.bytes_left == 0 {
+        return
+    }
+    apu.dmc.addr = if apu.dmc.addr == 0xFFFF { 0x8000 } else { apu.dmc.addr + 1 }
+    apu.dmc.bytes_left -= 1
+    if apu.dmc.bytes_left == 0 {
+        if apu.dmc.loop_flag {
+            apu.dmc.addr = apu.dmc.sample_addr
+            apu.dmc.bytes_left = apu.dmc.sample_len
+        } else if apu.dmc.irq_enable {
+            apu.dmc.irq = true
+        }
+    }
+}
+
+pub fn Apu.irq(apu: Apu) -> bool {
+    apu.frame_irq || apu.dmc.irq
+}
+
+pub fn Apu.take_samples(mut apu: Apu) -> Vec<i16> {
+    std.mem.take(mut apu.samples)
+}

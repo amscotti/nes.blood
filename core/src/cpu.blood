@@ -1,0 +1,50 @@
+namespace nes
+
+@derive(Copy)
+pub struct Cpu {
+    pub a: u8
+    pub x: u8
+    pub y: u8
+    pub sp: u8
+    pub p: u8
+    pub pc: u16
+    pub cycles: u64
+    pub nmi_pending: bool
+    pub nmi_defer: bool
+    pub irq_defer: bool
+    pub jammed: bool
+}
+
+pub fn Cpu.power_on() -> Cpu {
+    Cpu {
+        a: 0,
+        x: 0,
+        y: 0,
+        sp: 0xFD,
+        p: 0x24,
+        pc: 0,
+        cycles: 7,
+        nmi_pending: false,
+        nmi_defer: false,
+        irq_defer: false,
+        jammed: false,
+    }
+}
+
+pub fn Cpu.flag(cpu: Cpu, bit: u8) -> bool {
+    (cpu.p & bit) != 0
+}
+
+pub fn Cpu.set_flag(mut cpu: Cpu, bit: u8, on: bool) {
+    if on {
+        cpu.p |= bit
+    } else {
+        cpu.p &= ~bit
+    }
+    cpu.p |= 0x20
+}
+
+pub fn Cpu.set_zn(mut cpu: Cpu, v: u8) {
+    cpu.set_flag(0x02, v == 0)
+    cpu.set_flag(0x80, (v & 0x80) != 0)
+}

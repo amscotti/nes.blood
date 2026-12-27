@@ -1,0 +1,232 @@
+namespace nes
+
+pub struct Profile {
+    pub name: str
+    pub tiles: Map<u8, str>
+    pub memory: Vec<MemField>
+}
+
+pub struct MemField {
+    pub name: str
+    pub addr: u16
+    pub length: u64
+    pub format: str
+}
+
+pub fn Profile.empty() -> Profile {
+    Profile { name: "", tiles: Map.new(), memory: [] }
+}
+
+priv fn parse_hex_flex(s: str) -> u16 fails { std.Malformed } {
+    let t = std.text.trim(s)
+    if std.text.starts_with(t, "0x") || std.text.starts_with(t, "0X") {
+        parse_hex_u16(t[2..])?
+    } else {
+        parse_hex_u16(t)?
+    }
+}
+
+pub fn load_profile(text: str) -> Profile fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Value.parse(text)?
+    let p = Profile.empty()
+    if root.get_view("name") is .Some(name) {
+        if name.as_str() is .Some(s) {
+            p.name = s
+        }
+    }
+    if root.get_view("tiles") is .Some(tiles) {
+        if tiles is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = parse_hex_flex(keys[i])?
+                if values[i].as_str() is .Some(s) {
+                    p.tiles.insert(key.to_u8(), s)
+                }
+            }
+        }
+    }
+    if root.get_view("memory") is .Some(memory) {
+        if memory is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let node = values[i]
+                let addr: u16 = if node.get_view("addr") is .Some(a) {
+                    if a.as_u64() is .Some(n) {
+                        if n > 0xFFFF {
+                            fail std.Malformed { at: 0 }
+                        }
+                        n.to_u16()
+                    } else if a.as_str() is .Some(s) {
+                        parse_hex_flex(s)?
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+                let fmt = if node.get_view("format") is .Some(a) { a.as_str() ?? "u8" } else { "u8" }
+                let len = if node.get_view("length") is .Some(a) { a.as_u64() ?? 1 } else { 1 }
+                if len > 1024 {
+                    fail std.Malformed { at: 0 }
+                }
+                p.memory.push(MemField {
+                    name: keys[i].clone(),
+                    addr,
+                    length: len,
+                    format: fmt,
+                })
+            }
+        }
+    }
+    p
+}
+
+pub fn Machine.inspect(m: Machine, addr: u16) -> u8 {
+    if addr < 0x2000 {
+        m.ram[(addr & 0x07FF).to_u64()]
+    } else if addr < 0x4000 {
+        m.open_bus
+    } else if addr == 0x4015 {
+        let v: u8 = 0
+        if m.apu.pulse1.length > 0 { v |= 1 }
+        if m.apu.pulse2.length > 0 { v |= 2 }
+        if m.apu.triangle.length > 0 { v |= 4 }
+        if m.apu.noise.length > 0 { v |= 8 }
+        if m.apu.dmc.bytes_left > 0 { v |= 0x10 }
+        if m.apu.frame_irq { v |= 0x40 }
+        if m.apu.dmc.irq { v |= 0x80 }
+        v
+    } else if addr < 0x4020 {
+        m.open_bus
+    } else {
+        m.cart.cpu_read(addr) ?? m.open_bus
+    }
+}
+
+priv fn push_tile_char(mut out: std.bytes.Bytes, tile: i16, nonempty: u8, profile: Profile, mut ascii_guess: bool) {
+    if tile < 0 {
+        out.push_byte(' ')
+        return
+    }
+    let key = tile.to_u8()
+    if profile.tiles.get_view(key) is .Some(mapped) {
+        push_json_escaped(mut out, mapped)
+        return
+    }
+    if nonempty == 0 {
+        out.push_byte(' ')
+        return
+    }
+    if key >= 0x20 && key <= 0x5F {
+        ascii_guess = true
+        if key == '"' {
+            out.push_str("\\\"")
+        } else if key == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(key)
+        }
+        return
+    }
+    out.push_byte('#')
+}
+
+@overflow(wrap)
+priv fn write_field_json(mut out: std.bytes.Bytes, m: Machine, f: MemField) {
+    if f.format == "u8" {
+        out.push_u64(m.inspect(f.addr).to_u64())
+    } else if f.format == "u16le" {
+        let lo = m.inspect(f.addr).to_u64()
+        let hi = m.inspect(f.addr + 1).to_u64()
+        out.push_u64(lo | (hi << 8))
+    } else if f.format == "digits" {
+        out.push_byte('"')
+        for i in 0..f.length {
+            let d = m.inspect(f.addr + i.to_u16())
+            out.push_byte('0' + (d % 10))
+        }
+        out.push_byte('"')
+    } else {
+        out.push_byte('[')
+        for i in 0..f.length {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_u64(m.inspect(f.addr + i.to_u16()).to_u64())
+        }
+        out.push_byte(']')
+    }
+}
+
+pub fn text_observation(m: Machine, profile: Profile) -> str {
+    let ascii_guess = false
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("{\"frame\":")
+    out.push_u64(m.ppu.frame)
+    out.push_str(",\"rows\":[")
+    for r in 0..30 {
+        if r > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('"')
+        let row_t = r * 32
+        for c in 0..32 {
+            let idx = row_t + c
+            let tile = m.ppu.tile_fb[idx]
+            push_tile_char(mut out, tile, m.ppu.bg_tile_nonempty[idx], profile, mut ascii_guess)
+        }
+        out.push_byte('"')
+    }
+    out.push_str("],\"tiles\":[")
+    for r in 0..30 {
+        if r > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        let row_t = r * 32
+        for c in 0..32 {
+            if c > 0 {
+                out.push_byte(',')
+            }
+            out.push_i64(m.ppu.tile_fb[row_t + c].to_i64())
+        }
+        out.push_byte(']')
+    }
+    out.push_str("],\"sprites\":[")
+    let first = true
+    for i in 0..64 {
+        let base = i * 4
+        let y = m.ppu.oam[base]
+        if y < 0xEF {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            out.push_str("{\"i\":")
+            out.push_u64(i)
+            out.push_str(",\"x\":")
+            out.push_u64(m.ppu.oam[base + 3].to_u64())
+            out.push_str(",\"y\":")
+            out.push_u64((y + 1).to_u64())
+            out.push_str(",\"tile\":")
+            out.push_u64(m.ppu.oam[base + 1].to_u64())
+            out.push_str(",\"attr\":")
+            out.push_u64(m.ppu.oam[base + 2].to_u64())
+            out.push_byte('}')
+        }
+    }
+    out.push_str("],\"memory\":{")
+    let mi: u64 = 0
+    for f in profile.memory {
+        if mi > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('"')
+        push_json_escaped(mut out, f.name)
+        out.push_str("\":")
+        write_field_json(mut out, m, f)
+        mi += 1
+    }
+    out.push_str("},\"ascii_guess\":")
+    out.push_str(if ascii_guess { "true" } else { "false" })
+    out.push_byte('}')
+    out.into_str_lossy()
+}

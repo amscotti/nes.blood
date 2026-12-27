@@ -1,0 +1,48 @@
+namespace nes
+
+priv fn bench_nrom() -> Vec<u8> {
+    let rom: Vec<u8> = Vec.filled(16 + 16384 + 8192, 0)
+    rom[0] = 0x4E
+    rom[1] = 0x45
+    rom[2] = 0x53
+    rom[3] = 0x1A
+    rom[4] = 1
+    rom[5] = 1
+    // JMP $8000 at start of PRG bank.
+    rom[16] = 0x4C
+    rom[17] = 0x00
+    rom[18] = 0x80
+    // Reset, NMI, and IRQ vectors -> $8000.
+    rom[16 + 0x3FFA] = 0x00
+    rom[16 + 0x3FFB] = 0x80
+    rom[16 + 0x3FFC] = 0x00
+    rom[16 + 0x3FFD] = 0x80
+    rom[16 + 0x3FFE] = 0x00
+    rom[16 + 0x3FFF] = 0x80
+    rom
+}
+
+pub fn bench_run_frame(mut b: std.perf.Bencher) -> u64 {
+    let cart = try {
+        Cart.load(bench_nrom())?
+    } catch {
+        CartError { message } => {
+            let _ = message
+            return 0
+        },
+    }
+    let m = Machine.power_on(move cart)
+    m.apu.capture = false
+    // Warm up one frame before timing.
+    m.run_one_frame()
+    let acc: u64 = 0
+    while b.step() {
+        m.run_one_frame()
+        acc = acc.wrapping_add(m.ppu.frame_crc_hint())
+    }
+    acc
+}
+
+priv fn Ppu.frame_crc_hint(ppu: Ppu) -> u64 {
+    ppu.frame ^ ppu.fb[0].to_u64()
+}

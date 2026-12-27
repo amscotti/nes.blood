@@ -1,0 +1,867 @@
+namespace nes
+
+pub const STATE_VERSION: u32 = 6
+
+priv const STATE_BASE_CAP: u64 = 73728
+
+priv fn put_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn put_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn put_vec(mut out: std.bytes.Bytes, v: [u8]) {
+    out.push_u64_le(v.len())
+    out.push_bytes(v)
+}
+
+priv fn put_i16s(mut out: std.bytes.Bytes, v: [i16]) {
+    out.push_u64_le(v.len())
+    for s in v {
+        out.push_u16_le(s.to_u16())
+    }
+}
+
+priv fn put_pulse(mut out: std.bytes.Bytes, p: Pulse) {
+    put_bool(mut out, p.enabled)
+    out.push_byte(p.duty)
+    put_bool(mut out, p.halt)
+    put_bool(mut out, p.constant)
+    out.push_byte(p.volume)
+    out.push_u16_le(p.timer)
+    out.push_u16_le(p.timer_cur)
+    out.push_byte(p.seq)
+    out.push_byte(p.length)
+    put_bool(mut out, p.sweep_enable)
+    out.push_byte(p.sweep_period)
+    put_bool(mut out, p.sweep_negate)
+    out.push_byte(p.sweep_shift)
+    put_bool(mut out, p.sweep_reload)
+    out.push_byte(p.sweep_div)
+    put_bool(mut out, p.envelope_start)
+    out.push_byte(p.envelope_div)
+    out.push_byte(p.envelope_decay)
+    put_bool(mut out, p.ones)
+}
+
+priv fn put_mapper_state(mut out: std.bytes.Bytes, state: MapperState) {
+    match state {
+        .Nrom => out.push_byte(0),
+        .Mmc1 { shift, count, ctrl, chr0, chr1, prg, wrote, last_cycle } => {
+            out.push_byte(1)
+            out.push_byte(shift)
+            out.push_byte(count)
+            out.push_byte(ctrl)
+            out.push_byte(chr0)
+            out.push_byte(chr1)
+            out.push_byte(prg)
+            put_bool(mut out, wrote)
+            out.push_u64_le(last_cycle)
+        }
+        .Uxrom { bank } => {
+            out.push_byte(2)
+            out.push_byte(bank)
+        }
+        .Cnrom { bank } => {
+            out.push_byte(3)
+            out.push_byte(bank)
+        }
+        .Mmc3 { bank_select, regs, irq_latch, irq_counter, irq_reload, irq_enable, irq_pending, a12, a12_low_cycles, rev_a } => {
+            out.push_byte(4)
+            out.push_byte(bank_select)
+            for r in 0u64..8 {
+                out.push_byte(regs[r])
+            }
+            out.push_byte(irq_latch)
+            out.push_byte(irq_counter)
+            put_bool(mut out, irq_reload)
+            put_bool(mut out, irq_enable)
+            put_bool(mut out, irq_pending)
+            put_bool(mut out, a12)
+            out.push_byte(a12_low_cycles)
+            put_bool(mut out, rev_a)
+        }
+        .Axrom { bank } => {
+            out.push_byte(7)
+            out.push_byte(bank)
+        }
+        .Mmc2 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 } => {
+            out.push_byte(9)
+            out.push_byte(prg)
+            out.push_byte(chr0_fd)
+            out.push_byte(chr0_fe)
+            out.push_byte(chr1_fd)
+            out.push_byte(chr1_fe)
+            out.push_byte(latch0)
+            out.push_byte(latch1)
+        }
+        .Mmc4 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 } => {
+            out.push_byte(10)
+            out.push_byte(prg)
+            out.push_byte(chr0_fd)
+            out.push_byte(chr0_fe)
+            out.push_byte(chr1_fd)
+            out.push_byte(chr1_fe)
+            out.push_byte(latch0)
+            out.push_byte(latch1)
+        }
+        .ColorDreams { prg, chr } => {
+            out.push_byte(11)
+            out.push_byte(prg)
+            out.push_byte(chr)
+        }
+        .Gxrom { prg, chr } => {
+            out.push_byte(66)
+            out.push_byte(prg)
+            out.push_byte(chr)
+        }
+        .Camerica { bank } => {
+            out.push_byte(71)
+            out.push_byte(bank)
+        }
+    }
+}
+
+pub fn Machine.save_bytes(m: Machine) -> Vec<u8> {
+    let extra = m.cart.prg_ram.len() + (if m.cart.chr_ram { m.cart.chr.len() } else { 0 })
+    let out = std.bytes.Bytes.with_capacity(STATE_BASE_CAP + extra)
+    out.push_byte(m.cpu.a)
+    out.push_byte(m.cpu.x)
+    out.push_byte(m.cpu.y)
+    out.push_byte(m.cpu.sp)
+    out.push_byte(m.cpu.p)
+    out.push_u16_le(m.cpu.pc)
+    out.push_u64_le(m.cpu.cycles)
+    put_bool(mut out, m.cpu.nmi_pending)
+    put_bool(mut out, m.cpu.nmi_defer)
+    put_bool(mut out, m.cpu.irq_defer)
+    put_bool(mut out, m.cpu.jammed)
+    put_vec(mut out, m.ram)
+    out.push_byte(m.open_bus)
+    out.push_byte(m.pad1.buttons)
+    out.push_byte(m.pad1.shift)
+    put_bool(mut out, m.pad1.strobe)
+    out.push_byte(m.pad2.buttons)
+    out.push_byte(m.pad2.shift)
+    put_bool(mut out, m.pad2.strobe)
+    out.push_byte(m.dma_page)
+    put_bool(mut out, m.odd_cpu)
+    put_bool(mut out, m.nmi_after_two_dots)
+    put_bool(mut out, m.irq_after_two_dots)
+    put_vec(mut out, m.ppu.vram)
+    put_vec(mut out, m.ppu.palette)
+    put_vec(mut out, m.ppu.oam)
+    out.push_byte(m.ppu.ctrl)
+    out.push_byte(m.ppu.mask)
+    out.push_byte(m.ppu.status)
+    out.push_byte(m.ppu.oam_addr)
+    out.push_u16_le(m.ppu.v)
+    out.push_u16_le(m.ppu.t)
+    out.push_byte(m.ppu.fine_x)
+    put_bool(mut out, m.ppu.w)
+    out.push_byte(m.ppu.read_buf)
+    out.push_u16_le(m.ppu.scanline)
+    out.push_u16_le(m.ppu.dot)
+    put_bool(mut out, m.ppu.odd)
+    out.push_u64_le(m.ppu.frame)
+    put_bool(mut out, m.ppu.nmi_edge)
+    out.push_byte(m.ppu.open_bus)
+    put_vec(mut out, m.ppu.fb)
+    put_i16s(mut out, m.ppu.tile_fb)
+    let mirror: u8 = match m.cart.mirror {
+        .Horizontal => 0,
+        .Vertical => 1,
+        .Single0 => 2,
+        .Single1 => 3,
+        .Four => 4,
+    }
+    out.push_byte(mirror)
+    out.push_u16_le(m.ppu.bg_shift_lo)
+    out.push_u16_le(m.ppu.bg_shift_hi)
+    out.push_u16_le(m.ppu.at_shift_lo)
+    out.push_u16_le(m.ppu.at_shift_hi)
+    put_bool(mut out, m.ppu.at_latch_lo)
+    put_bool(mut out, m.ppu.at_latch_hi)
+    out.push_byte(m.ppu.nt_byte)
+    out.push_byte(m.ppu.nt_cur)
+    out.push_byte(m.ppu.nt_next)
+    put_vec(mut out, m.ppu.bg_tile_nonempty)
+    out.push_byte(m.ppu.at_byte)
+    out.push_byte(m.ppu.bg_lo)
+    out.push_byte(m.ppu.bg_hi)
+    put_vec(mut out, m.ppu.sec_oam)
+    out.push_byte(m.ppu.spr_count)
+    for i in 0u64..8 {
+        out.push_byte(m.ppu.spr_lo[i])
+        out.push_byte(m.ppu.spr_hi[i])
+        out.push_byte(m.ppu.spr_attr[i])
+        out.push_byte(m.ppu.spr_x[i])
+    }
+    put_bool(mut out, m.ppu.spr_zero_here)
+    put_bool(mut out, m.ppu.suppress_vbl)
+    out.push_u16_le(m.ppu.bus_addr)
+    put_bool(mut out, m.ppu.vbl_nmi)
+    put_bool(mut out, m.ppu.skip_render)
+    out.push_byte(m.ppu.a12_div)
+    put_vec(mut out, m.ppu.scanline_emph)
+    put_vec(mut out, m.cart.prg_ram)
+    if m.cart.chr_ram {
+        put_vec(mut out, m.cart.chr)
+    }
+    put_bool(mut out, m.cart.prg_ram_enable)
+    put_bool(mut out, m.cart.prg_ram_write)
+    put_bool(mut out, m.cart.prg_ram_dirty)
+    out.push_u32_le(m.cart.rom_crc)
+    put_mapper_state(mut out, m.cart.state)
+    put_pulse(mut out, m.apu.pulse1)
+    put_pulse(mut out, m.apu.pulse2)
+    put_bool(mut out, m.apu.triangle.enabled)
+    put_bool(mut out, m.apu.triangle.control)
+    out.push_byte(m.apu.triangle.linear_reload_value)
+    out.push_byte(m.apu.triangle.linear)
+    put_bool(mut out, m.apu.triangle.linear_reload)
+    out.push_u16_le(m.apu.triangle.timer)
+    out.push_u16_le(m.apu.triangle.timer_cur)
+    out.push_byte(m.apu.triangle.seq)
+    out.push_byte(m.apu.triangle.length)
+    put_bool(mut out, m.apu.noise.enabled)
+    put_bool(mut out, m.apu.noise.halt)
+    put_bool(mut out, m.apu.noise.constant)
+    out.push_byte(m.apu.noise.volume)
+    put_bool(mut out, m.apu.noise.mode)
+    out.push_byte(m.apu.noise.period)
+    out.push_u16_le(m.apu.noise.timer_cur)
+    out.push_u16_le(m.apu.noise.shift)
+    out.push_byte(m.apu.noise.length)
+    put_bool(mut out, m.apu.noise.envelope_start)
+    out.push_byte(m.apu.noise.envelope_div)
+    out.push_byte(m.apu.noise.envelope_decay)
+    put_bool(mut out, m.apu.dmc.enabled)
+    put_bool(mut out, m.apu.dmc.irq_enable)
+    put_bool(mut out, m.apu.dmc.loop_flag)
+    out.push_byte(m.apu.dmc.rate)
+    out.push_u16_le(m.apu.dmc.timer_cur)
+    out.push_byte(m.apu.dmc.output)
+    out.push_u16_le(m.apu.dmc.sample_addr)
+    out.push_u16_le(m.apu.dmc.sample_len)
+    out.push_u16_le(m.apu.dmc.addr)
+    out.push_u16_le(m.apu.dmc.bytes_left)
+    out.push_byte(m.apu.dmc.shift)
+    out.push_byte(m.apu.dmc.bits)
+    out.push_byte(m.apu.dmc.buffer)
+    put_bool(mut out, m.apu.dmc.buffer_full)
+    put_bool(mut out, m.apu.dmc.silence)
+    put_bool(mut out, m.apu.dmc.irq)
+    put_bool(mut out, m.apu.dmc.dma_pending)
+    out.push_byte(m.apu.frame_mode)
+    put_bool(mut out, m.apu.frame_irq_inhibit)
+    put_bool(mut out, m.apu.frame_irq)
+    out.push_u16_le(m.apu.frame_cycle)
+    out.push_byte(m.apu.frame_reset_delay)
+    out.push_byte(m.apu.frame_pending_mode)
+    put_bool(mut out, m.apu.put_cycle)
+    put_bool(mut out, m.apu.capture)
+    out.push_u64_le(m.apu.cycle)
+    out.push_u32_le(m.apu.sample_acc)
+    put_f64(mut out, m.apu.hpf_prev_in)
+    put_f64(mut out, m.apu.hpf_prev_out)
+    out.into_vec()
+}
+
+priv fn read_flag(mut r: std.bytes.Reader) -> Option<bool> {
+    let b = r.u8()?
+    .Some(b != 0)
+}
+
+priv fn read_f64(mut r: std.bytes.Reader) -> Option<f64> {
+    let bits = r.u64_le()?
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn read_vec_exact(mut r: std.bytes.Reader, want: u64) -> Option<Vec<u8>> {
+    let n = r.u64_le()?
+    if n != want {
+        return .None
+    }
+    let slice = r.take(n)?
+    .Some(slice.to_vec())
+}
+
+priv fn read_vec_vram(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u64_le()?
+    if n != 2048 && n != 4096 {
+        return .None
+    }
+    let slice = r.take(n)?
+    .Some(slice.to_vec())
+}
+
+priv fn read_i16s_exact(mut r: std.bytes.Reader, want: u64) -> Option<Vec<i16>> {
+    let n = r.u64_le()?
+    if n != want || n > r.remaining() / 2 {
+        return .None
+    }
+    let out: Vec<i16> = []
+    for _ in 0u64..n {
+        let v = r.u16_le()?
+        // tile_fb entries are -1 (blank) or a tile number 0..255.
+        if v > 255 && v != 0xFFFF {
+            return .None
+        }
+        out.push(v.to_i16())
+    }
+    .Some(out)
+}
+
+priv fn read_legacy_tile_fb(mut r: std.bytes.Reader) -> Option<Vec<i16>> {
+    let n = r.u64_le()?
+    if n != 61440 || n > r.remaining() / 2 {
+        return .None
+    }
+    let raw = r.take(61440 * 2)?
+    let out: Vec<i16> = Vec.filled(960, -1)
+    for row in 0u64..30 {
+        let row_y = (row * 8 + 4) * 256
+        let row_t = row * 32
+        for col in 0u64..32 {
+            let off = (row_y + (col * 8 + 4)) * 2
+            let lo = raw[off].to_u16()
+            let hi = raw[off + 1].to_u16()
+            out[row_t + col] = (lo | (hi << 8)).to_i16()
+        }
+    }
+    .Some(out)
+}
+
+priv fn skip_i16s(mut r: std.bytes.Reader) -> Option<()> {
+    let n = r.u64_le()?
+    if n > 8_388_608 || n > r.remaining() / 2 {
+        return .None
+    }
+    r.skip(n * 2)
+}
+
+priv fn read_pulse(mut r: std.bytes.Reader) -> Option<Pulse> {
+    let enabled = read_flag(mut r)?
+    let duty = r.u8()?
+    let halt = read_flag(mut r)?
+    let constant = read_flag(mut r)?
+    let volume = r.u8()?
+    let timer = r.u16_le()?
+    let timer_cur = r.u16_le()?
+    let seq = r.u8()?
+    let length = r.u8()?
+    let sweep_enable = read_flag(mut r)?
+    let sweep_period = r.u8()?
+    let sweep_negate = read_flag(mut r)?
+    let sweep_shift = r.u8()?
+    let sweep_reload = read_flag(mut r)?
+    let sweep_div = r.u8()?
+    let envelope_start = read_flag(mut r)?
+    let envelope_div = r.u8()?
+    let envelope_decay = r.u8()?
+    let ones = read_flag(mut r)?
+    if duty > 3 || seq > 7 || volume > 15 || envelope_decay > 15 || sweep_shift > 7 {
+        return .None
+    }
+    .Some(Pulse {
+        enabled,
+        duty,
+        halt,
+        constant,
+        volume,
+        timer,
+        timer_cur,
+        seq,
+        length,
+        sweep_enable,
+        sweep_period,
+        sweep_negate,
+        sweep_shift,
+        sweep_reload,
+        sweep_div,
+        envelope_start,
+        envelope_div,
+        envelope_decay,
+        ones,
+    })
+}
+
+priv fn read_mapper_state(mut r: std.bytes.Reader, mapper: u16, version: u32) -> Option<MapperState> {
+    let tag = r.u8()?
+    if tag.to_u16() != mapper {
+        return .None
+    }
+    match tag {
+        0 => .Some(.Nrom),
+        1 => {
+            let shift = r.u8()?
+            let count = r.u8()?
+            let ctrl = r.u8()?
+            let chr0 = r.u8()?
+            let chr1 = r.u8()?
+            let prg = r.u8()?
+            let wrote = read_flag(mut r)?
+            let last_cycle = r.u64_le()?
+            .Some(.Mmc1 { shift, count, ctrl, chr0, chr1, prg, wrote, last_cycle })
+        }
+        2 => {
+            let bank = r.u8()?
+            .Some(.Uxrom { bank })
+        }
+        3 => {
+            let bank = r.u8()?
+            .Some(.Cnrom { bank })
+        }
+        4 => {
+            let bank_select = r.u8()?
+            let regs: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            for k in 0u64..8 {
+                regs[k] = r.u8()?
+            }
+            let irq_latch = r.u8()?
+            let irq_counter = r.u8()?
+            let irq_reload = read_flag(mut r)?
+            let irq_enable = read_flag(mut r)?
+            let irq_pending = read_flag(mut r)?
+            let a12 = read_flag(mut r)?
+            let a12_low_cycles = r.u8()?
+            let rev_a = if version >= 5 { read_flag(mut r)? } else { false }
+            .Some(.Mmc3 { bank_select, regs, irq_latch, irq_counter, irq_reload, irq_enable, irq_pending, a12, a12_low_cycles, rev_a })
+        }
+        7 => {
+            let bank = r.u8()?
+            .Some(.Axrom { bank })
+        }
+        9 => {
+            let prg = r.u8()?
+            let chr0_fd = r.u8()?
+            let chr0_fe = r.u8()?
+            let chr1_fd = r.u8()?
+            let chr1_fe = r.u8()?
+            let latch0 = r.u8()?
+            let latch1 = r.u8()?
+            .Some(.Mmc2 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 })
+        }
+        10 => {
+            let prg = r.u8()?
+            let chr0_fd = r.u8()?
+            let chr0_fe = r.u8()?
+            let chr1_fd = r.u8()?
+            let chr1_fe = r.u8()?
+            let latch0 = r.u8()?
+            let latch1 = r.u8()?
+            .Some(.Mmc4 { prg, chr0_fd, chr0_fe, chr1_fd, chr1_fe, latch0, latch1 })
+        }
+        11 => {
+            let prg = r.u8()?
+            let chr = r.u8()?
+            .Some(.ColorDreams { prg, chr })
+        }
+        66 => {
+            let prg = r.u8()?
+            let chr = r.u8()?
+            .Some(.Gxrom { prg, chr })
+        }
+        71 => {
+            let bank = r.u8()?
+            .Some(.Camerica { bank })
+        }
+        _ => .None,
+    }
+}
+
+priv fn read_apu_common(mut m: Machine, mut r: std.bytes.Reader) -> bool {
+    m.apu.pulse1 = read_pulse(mut r) ?? return false
+    m.apu.pulse2 = read_pulse(mut r) ?? return false
+    m.apu.triangle.enabled = read_flag(mut r) ?? return false
+    m.apu.triangle.control = read_flag(mut r) ?? return false
+    m.apu.triangle.linear_reload_value = r.u8() ?? return false
+    m.apu.triangle.linear = r.u8() ?? return false
+    m.apu.triangle.linear_reload = read_flag(mut r) ?? return false
+    m.apu.triangle.timer = r.u16_le() ?? return false
+    m.apu.triangle.timer_cur = r.u16_le() ?? return false
+    let tri_seq = r.u8() ?? return false
+    if tri_seq > 31 {
+        return false
+    }
+    m.apu.triangle.seq = tri_seq
+    m.apu.triangle.length = r.u8() ?? return false
+    m.apu.noise.enabled = read_flag(mut r) ?? return false
+    m.apu.noise.halt = read_flag(mut r) ?? return false
+    m.apu.noise.constant = read_flag(mut r) ?? return false
+    let noise_volume = r.u8() ?? return false
+    if noise_volume > 15 {
+        return false
+    }
+    m.apu.noise.volume = noise_volume
+    m.apu.noise.mode = read_flag(mut r) ?? return false
+    let noise_period = r.u8() ?? return false
+    if noise_period > 15 {
+        return false
+    }
+    m.apu.noise.period = noise_period
+    m.apu.noise.timer_cur = r.u16_le() ?? return false
+    m.apu.noise.shift = r.u16_le() ?? return false
+    m.apu.noise.length = r.u8() ?? return false
+    m.apu.noise.envelope_start = read_flag(mut r) ?? return false
+    m.apu.noise.envelope_div = r.u8() ?? return false
+    let noise_decay = r.u8() ?? return false
+    if noise_decay > 15 {
+        return false
+    }
+    m.apu.noise.envelope_decay = noise_decay
+    m.apu.dmc.enabled = read_flag(mut r) ?? return false
+    m.apu.dmc.irq_enable = read_flag(mut r) ?? return false
+    m.apu.dmc.loop_flag = read_flag(mut r) ?? return false
+    let dmc_rate = r.u8() ?? return false
+    if dmc_rate > 15 {
+        return false
+    }
+    m.apu.dmc.rate = dmc_rate
+    m.apu.dmc.timer_cur = r.u16_le() ?? return false
+    let dmc_output = r.u8() ?? return false
+    if dmc_output > 127 {
+        return false
+    }
+    m.apu.dmc.output = dmc_output
+    m.apu.dmc.sample_addr = r.u16_le() ?? return false
+    m.apu.dmc.sample_len = r.u16_le() ?? return false
+    m.apu.dmc.addr = r.u16_le() ?? return false
+    m.apu.dmc.bytes_left = r.u16_le() ?? return false
+    m.apu.dmc.shift = r.u8() ?? return false
+    m.apu.dmc.bits = r.u8() ?? return false
+    m.apu.dmc.buffer = r.u8() ?? return false
+    m.apu.dmc.buffer_full = read_flag(mut r) ?? return false
+    m.apu.dmc.silence = read_flag(mut r) ?? return false
+    m.apu.dmc.irq = read_flag(mut r) ?? return false
+    m.apu.dmc.dma_pending = read_flag(mut r) ?? return false
+    m.apu.frame_mode = r.u8() ?? return false
+    m.apu.frame_irq_inhibit = read_flag(mut r) ?? return false
+    m.apu.frame_irq = read_flag(mut r) ?? return false
+    m.apu.frame_cycle = r.u16_le() ?? return false
+    m.apu.frame_reset_delay = r.u8() ?? return false
+    m.apu.frame_pending_mode = r.u8() ?? return false
+    m.apu.put_cycle = read_flag(mut r) ?? return false
+    m.apu.capture = read_flag(mut r) ?? return false
+    m.apu.cycle = r.u64_le() ?? return false
+    m.apu.sample_acc = r.u32_le() ?? return false
+    true
+}
+
+priv fn Machine.try_load_bytes_version(mut m: Machine, data: [u8], version: u32) -> bool {
+    let backup = m.save_bytes()
+    let capture = m.apu.capture
+    if !m.apply_bytes(data, version) {
+        let _ = m.apply_bytes(backup, STATE_VERSION)
+        m.apu.capture = capture
+        return false
+    }
+    m.apu.capture = capture
+    true
+}
+
+pub fn Machine.try_load_bytes(mut m: Machine, move data: Vec<u8>) -> bool {
+    m.try_load_bytes_version(data, STATE_VERSION)
+}
+
+priv fn Machine.apply_bytes(mut m: Machine, data: [u8], version: u32) -> bool {
+    let r = std.bytes.Reader.new(data)
+    let legacy = version < 4
+    m.cpu.a = r.u8() ?? return false
+    m.cpu.x = r.u8() ?? return false
+    m.cpu.y = r.u8() ?? return false
+    m.cpu.sp = r.u8() ?? return false
+    m.cpu.p = r.u8() ?? return false
+    m.cpu.pc = r.u16_le() ?? return false
+    m.cpu.cycles = r.u64_le() ?? return false
+    m.cpu.nmi_pending = read_flag(mut r) ?? return false
+    m.cpu.nmi_defer = read_flag(mut r) ?? return false
+    m.cpu.irq_defer = if version >= 5 { read_flag(mut r) ?? return false } else { false }
+    if legacy {
+        r.skip(8) ?? return false
+    }
+    m.cpu.jammed = read_flag(mut r) ?? return false
+    m.ram = read_vec_exact(mut r, 2048) ?? return false
+    m.open_bus = r.u8() ?? return false
+    m.pad1.buttons = r.u8() ?? return false
+    m.pad1.shift = r.u8() ?? return false
+    m.pad1.strobe = read_flag(mut r) ?? return false
+    m.pad2.buttons = r.u8() ?? return false
+    m.pad2.shift = r.u8() ?? return false
+    m.pad2.strobe = read_flag(mut r) ?? return false
+    m.dma_page = r.u8() ?? return false
+    m.odd_cpu = read_flag(mut r) ?? return false
+    if legacy {
+        r.skip(1) ?? return false
+    }
+    m.nmi_after_two_dots = read_flag(mut r) ?? return false
+    m.irq_after_two_dots = if version >= 5 { read_flag(mut r) ?? return false } else { false }
+    m.ppu.vram = read_vec_vram(mut r) ?? return false
+    m.ppu.palette = read_vec_exact(mut r, 32) ?? return false
+    m.ppu.oam = read_vec_exact(mut r, 256) ?? return false
+    m.ppu.ctrl = r.u8() ?? return false
+    m.ppu.mask = r.u8() ?? return false
+    m.ppu.status = r.u8() ?? return false
+    m.ppu.oam_addr = r.u8() ?? return false
+    m.ppu.v = r.u16_le() ?? return false
+    m.ppu.t = r.u16_le() ?? return false
+    m.ppu.fine_x = r.u8() ?? return false
+    m.ppu.w = read_flag(mut r) ?? return false
+    m.ppu.read_buf = r.u8() ?? return false
+    m.ppu.scanline = r.u16_le() ?? return false
+    m.ppu.dot = r.u16_le() ?? return false
+    if m.ppu.scanline > 261 || m.ppu.dot > 340 || m.ppu.fine_x > 7 || m.ppu.v > 0x7FFF || m.ppu.t > 0x7FFF {
+        return false
+    }
+    m.ppu.odd = read_flag(mut r) ?? return false
+    m.ppu.frame = r.u64_le() ?? return false
+    if legacy {
+        r.skip(1) ?? return false
+    }
+    m.ppu.nmi_edge = read_flag(mut r) ?? return false
+    m.ppu.open_bus = r.u8() ?? return false
+    m.ppu.fb = read_vec_exact(mut r, 61440) ?? return false
+    m.ppu.tile_fb = if legacy {
+        read_legacy_tile_fb(mut r) ?? return false
+    } else {
+        read_i16s_exact(mut r, 960) ?? return false
+    }
+    let mirror = r.u8() ?? return false
+    if mirror == 4 && m.ppu.vram.len() != 4096 {
+        return false
+    }
+    m.cart.mirror = match mirror {
+        0 => Mirror.Horizontal,
+        1 => Mirror.Vertical,
+        2 => Mirror.Single0,
+        3 => Mirror.Single1,
+        4 => Mirror.Four,
+        _ => return false,
+    }
+    m.ppu.bg_shift_lo = r.u16_le() ?? return false
+    m.ppu.bg_shift_hi = r.u16_le() ?? return false
+    m.ppu.at_shift_lo = r.u16_le() ?? return false
+    m.ppu.at_shift_hi = r.u16_le() ?? return false
+    m.ppu.at_latch_lo = read_flag(mut r) ?? return false
+    m.ppu.at_latch_hi = read_flag(mut r) ?? return false
+    m.ppu.nt_byte = r.u8() ?? return false
+    if legacy {
+        m.ppu.nt_cur = 0
+        m.ppu.nt_next = 0
+        let z: u8 = 0
+        m.ppu.bg_tile_nonempty = Vec.filled(960, z)
+    } else {
+        m.ppu.nt_cur = r.u8() ?? return false
+        m.ppu.nt_next = r.u8() ?? return false
+        m.ppu.bg_tile_nonempty = read_vec_exact(mut r, 960) ?? return false
+    }
+    m.ppu.at_byte = r.u8() ?? return false
+    m.ppu.bg_lo = r.u8() ?? return false
+    m.ppu.bg_hi = r.u8() ?? return false
+    m.ppu.sec_oam = read_vec_exact(mut r, 32) ?? return false
+    let spr_count = r.u8() ?? return false
+    if spr_count > 8 {
+        return false
+    }
+    m.ppu.spr_count = spr_count
+    for i in 0u64..8 {
+        m.ppu.spr_lo[i] = r.u8() ?? return false
+        m.ppu.spr_hi[i] = r.u8() ?? return false
+        m.ppu.spr_attr[i] = r.u8() ?? return false
+        m.ppu.spr_x[i] = r.u8() ?? return false
+    }
+    m.ppu.spr_zero_here = read_flag(mut r) ?? return false
+    if legacy {
+        r.skip(6) ?? return false
+    }
+    m.ppu.suppress_vbl = read_flag(mut r) ?? return false
+    m.ppu.bus_addr = r.u16_le() ?? return false
+    m.ppu.vbl_nmi = read_flag(mut r) ?? return false
+    m.ppu.skip_render = read_flag(mut r) ?? return false
+    m.ppu.a12_div = if legacy { 0 } else { r.u8() ?? return false }
+    if version >= 6 {
+        m.ppu.scanline_emph = read_vec_exact(mut r, 240) ?? return false
+    } else {
+        let z: u8 = 0
+        m.ppu.scanline_emph = Vec.filled(240, z)
+    }
+    let prg_ram_len = m.cart.prg_ram.len()
+    m.cart.prg_ram = read_vec_exact(mut r, prg_ram_len) ?? return false
+    if version < 3 || m.cart.chr_ram {
+        let chr_len = m.cart.chr.len()
+        m.cart.chr = read_vec_exact(mut r, chr_len) ?? return false
+    }
+    m.cart.prg_ram_enable = read_flag(mut r) ?? return false
+    m.cart.prg_ram_write = read_flag(mut r) ?? return false
+    if !legacy {
+        m.cart.prg_ram_dirty = read_flag(mut r) ?? return false
+        m.cart.rom_crc = r.u32_le() ?? return false
+        m.cart.state = read_mapper_state(mut r, m.cart.mapper, version) ?? return false
+        if !read_apu_common(mut m, mut r) {
+            return false
+        }
+        m.apu.samples = []
+        m.apu.hpf_prev_in = read_f64(mut r) ?? return false
+        m.apu.hpf_prev_out = read_f64(mut r) ?? return false
+        return r.is_empty()
+    }
+    let mmc1_shift = r.u8() ?? return false
+    let mmc1_count = r.u8() ?? return false
+    let mmc1_ctrl = r.u8() ?? return false
+    let mmc1_chr0 = r.u8() ?? return false
+    let mmc1_chr1 = r.u8() ?? return false
+    let mmc1_prg = r.u8() ?? return false
+    let bank = r.u8() ?? return false
+    let mmc3_bank_select = r.u8() ?? return false
+    let mmc3_regs: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for k in 0u64..8 {
+        mmc3_regs[k] = r.u8() ?? return false
+    }
+    let mmc3_irq_latch = r.u8() ?? return false
+    let mmc3_irq_counter = r.u8() ?? return false
+    let mmc3_irq_reload = read_flag(mut r) ?? return false
+    let mmc3_irq_enable = read_flag(mut r) ?? return false
+    let mmc3_irq_pending = read_flag(mut r) ?? return false
+    let mmc3_a12 = read_flag(mut r) ?? return false
+    let mmc3_a12_low_cycles = r.u8() ?? return false
+    if !read_apu_common(mut m, mut r) {
+        return false
+    }
+    if version < 3 {
+        skip_i16s(mut r) ?? return false
+    }
+    m.apu.samples = []
+    m.apu.hpf_prev_in = 0.0
+    m.apu.hpf_prev_out = 0.0
+    m.cart.prg_ram_dirty = read_flag(mut r) ?? return false
+    m.cart.rom_crc = r.u32_le() ?? return false
+    let mmc1_wrote = read_flag(mut r) ?? return false
+    let mmc1_last_cycle = r.u64_le() ?? return false
+    let axrom_bank: u8 = 0
+    let mmc2_prg: u8 = 0
+    let mmc2_chr0_fd: u8 = 0
+    let mmc2_chr0_fe: u8 = 0
+    let mmc2_chr1_fd: u8 = 0
+    let mmc2_chr1_fe: u8 = 0
+    let mmc2_latch0: u8 = 0xFE
+    let mmc2_latch1: u8 = 0xFE
+    if version >= 2 || !r.is_empty() {
+        axrom_bank = r.u8() ?? return false
+        mmc2_prg = r.u8() ?? return false
+        mmc2_chr0_fd = r.u8() ?? return false
+        mmc2_chr0_fe = r.u8() ?? return false
+        mmc2_chr1_fd = r.u8() ?? return false
+        mmc2_chr1_fe = r.u8() ?? return false
+        mmc2_latch0 = r.u8() ?? return false
+        mmc2_latch1 = r.u8() ?? return false
+    }
+    m.cart.state = match m.cart.mapper {
+        1 => .Mmc1 {
+            shift: mmc1_shift,
+            count: mmc1_count,
+            ctrl: mmc1_ctrl,
+            chr0: mmc1_chr0,
+            chr1: mmc1_chr1,
+            prg: mmc1_prg,
+            wrote: mmc1_wrote,
+            last_cycle: mmc1_last_cycle,
+        },
+        2 => .Uxrom { bank },
+        3 => .Cnrom { bank },
+        4 => .Mmc3 {
+            bank_select: mmc3_bank_select,
+            regs: mmc3_regs,
+            irq_latch: mmc3_irq_latch,
+            irq_counter: mmc3_irq_counter,
+            irq_reload: mmc3_irq_reload,
+            irq_enable: mmc3_irq_enable,
+            irq_pending: mmc3_irq_pending,
+            a12: mmc3_a12,
+            a12_low_cycles: mmc3_a12_low_cycles,
+            rev_a: false,
+        },
+        7 => .Axrom { bank: axrom_bank },
+        9 => .Mmc2 {
+            prg: mmc2_prg,
+            chr0_fd: mmc2_chr0_fd,
+            chr0_fe: mmc2_chr0_fe,
+            chr1_fd: mmc2_chr1_fd,
+            chr1_fe: mmc2_chr1_fe,
+            latch0: mmc2_latch0,
+            latch1: mmc2_latch1,
+        },
+        _ => .Nrom,
+    }
+    r.is_empty()
+}
+
+pub struct StateError {
+    pub message: str
+}
+
+priv fn state_err(move message: str) -> StateError {
+    StateError { message }
+}
+
+pub fn encode_state_file(rom_crc: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20 + payload.len())
+    out.push_str("BNES")
+    out.push_u32_le(STATE_VERSION)
+    out.push_u32_le(rom_crc)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    out.push_u32_le(std.hash.crc32(payload))
+    out.into_vec()
+}
+
+priv fn read_u32_at(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1].to_u32()
+    let b2 = data[at + 2].to_u32()
+    let b3 = data[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn decode_state_file_versioned(data: [u8], rom_crc: u32) -> (u32, [u8]) fails { StateError } {
+    if data.len() < 20 {
+        fail state_err("save state is truncated")
+    }
+    if data[0] != 'B' || data[1] != 'N' || data[2] != 'E' || data[3] != 'S' {
+        fail state_err("save state magic is not BNES")
+    }
+    let version = read_u32_at(data, 4)
+    if version < 1 || version > STATE_VERSION {
+        fail state_err("unsupported save state version $version")
+    }
+    let file_crc = read_u32_at(data, 8)
+    if file_crc != rom_crc {
+        fail state_err("save state is for a different ROM")
+    }
+    let payload_len = read_u32_at(data, 12).to_u64()
+    if payload_len > data.len() || 16 + payload_len + 4 != data.len() {
+        fail state_err("save state is truncated or has extra bytes")
+    }
+    let payload = data[16..16 + payload_len]
+    let want = read_u32_at(data, 16 + payload_len)
+    if std.hash.crc32(payload) != want {
+        fail state_err("save state checksum does not match")
+    }
+    (version, payload)
+}
+
+pub fn decode_state_file(data: [u8], rom_crc: u32) -> Vec<u8> fails { StateError } {
+    let (_, payload) = decode_state_file_versioned(data, rom_crc)?
+    payload.to_vec()
+}
+
+pub fn Machine.save_state_file(m: Machine) -> Vec<u8> {
+    encode_state_file(m.cart.rom_crc, m.save_bytes())
+}
+
+pub fn Machine.load_state_file(mut m: Machine, data: [u8]) -> bool fails { StateError } {
+    let (version, payload) = decode_state_file_versioned(data, m.cart.rom_crc)?
+    m.try_load_bytes_version(payload, version)
+}

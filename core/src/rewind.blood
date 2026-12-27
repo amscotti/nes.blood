@@ -1,0 +1,146 @@
+namespace nes
+
+pub struct Rewind {
+    pub enabled: bool
+    pub stride: u64
+    pub max: u64
+    pub since: u64
+    pub count: u64
+    pub head: u64
+    pub tip_live: bool
+    pub tip_frame: u64
+    pub tip_cycles: u64
+    pub slots: Vec<Vec<u8>>
+}
+
+pub fn Rewind.disabled() -> Rewind {
+    Rewind {
+        enabled: false,
+        stride: 2,
+        max: 0,
+        since: 0,
+        count: 0,
+        head: 0,
+        tip_live: false,
+        tip_frame: 0,
+        tip_cycles: 0,
+        slots: [],
+    }
+}
+
+pub fn Rewind.for_seconds(seconds: u64) -> Rewind {
+    if seconds == 0 {
+        return Rewind.disabled()
+    }
+    let capped = if seconds > 60 { 60 } else { seconds }
+    // About 60 frames per second, one snapshot every 2 frames.
+    let max = capped * 30
+    let slots: Vec<Vec<u8>> = []
+    for _ in 0u64..max {
+        slots.push([])
+    }
+    Rewind {
+        enabled: true,
+        stride: 2,
+        max,
+        since: 0,
+        count: 0,
+        head: 0,
+        tip_live: false,
+        tip_frame: 0,
+        tip_cycles: 0,
+        slots,
+    }
+}
+
+pub fn Rewind.clear(mut rewind: Rewind) {
+    rewind.since = 0
+    rewind.count = 0
+    rewind.head = 0
+    rewind.tip_live = false
+    rewind.tip_frame = 0
+    rewind.tip_cycles = 0
+}
+
+pub fn Rewind.sync_tip(mut rewind: Rewind, m: Machine) {
+    // MCP step records a snapshot while buttons are held, then releases them.
+    // Refresh that tip so the live state matches the newest snapshot again.
+    if !rewind.enabled || rewind.count == 0 || rewind.max == 0 || rewind.since != 0 {
+        return
+    }
+    let tip = rewind.newest()
+    rewind.slots[tip] = m.save_bytes()
+    rewind.tip_live = true
+    rewind.tip_frame = m.ppu.frame
+    rewind.tip_cycles = m.cpu.cycles
+}
+
+pub fn Rewind.note_frame(mut rewind: Rewind, m: Machine) {
+    if !rewind.enabled || rewind.max == 0 {
+        return
+    }
+    rewind.since += 1
+    if rewind.since < rewind.stride {
+        rewind.tip_live = false
+        return
+    }
+    rewind.since = 0
+    rewind.slots[rewind.head] = m.save_bytes()
+    rewind.head = (rewind.head + 1) % rewind.max
+    if rewind.count < rewind.max {
+        rewind.count += 1
+    }
+    rewind.tip_live = true
+    rewind.tip_frame = m.ppu.frame
+    rewind.tip_cycles = m.cpu.cycles
+}
+
+priv fn Rewind.newest(rewind: Rewind) -> u64 {
+    if rewind.head == 0 { rewind.max - 1 } else { rewind.head - 1 }
+}
+
+pub fn Rewind.step_back(mut rewind: Rewind, mut m: Machine) -> bool {
+    if !rewind.enabled || rewind.count == 0 || rewind.max == 0 {
+        return false
+    }
+    if rewind.tip_live && m.ppu.frame == rewind.tip_frame && m.cpu.cycles == rewind.tip_cycles {
+        // The newest snapshot is the live state itself; stepping back needs
+        // an earlier snapshot. Fail before mutating when there is none.
+        if rewind.count < 2 {
+            return false
+        }
+        rewind.head = rewind.newest()
+        rewind.count -= 1
+        rewind.tip_live = false
+    }
+    if rewind.count == 0 {
+        return false
+    }
+    let at = rewind.newest()
+    rewind.since = 0
+    let data = rewind.slots[at].clone()
+    if !m.try_load_bytes(move data) {
+        rewind.tip_live = false
+        return false
+    }
+    rewind.tip_live = true
+    rewind.tip_frame = m.ppu.frame
+    rewind.tip_cycles = m.cpu.cycles
+    true
+}
+
+pub fn Rewind.frames_back(mut rewind: Rewind, mut m: Machine, frames: u64) -> u64 {
+    if frames == 0 || rewind.stride == 0 {
+        return 0
+    }
+    let want = (frames + rewind.stride - 1) / rewind.stride
+    let n = if want < rewind.count { want } else { rewind.count }
+    let moved: u64 = 0
+    for _ in 0u64..n {
+        if !rewind.step_back(mut m) {
+            break
+        }
+        moved += 1
+    }
+    moved * rewind.stride
+}

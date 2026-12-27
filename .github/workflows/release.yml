@@ -1,0 +1,76 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            suffix: linux-x86_64
+          - os: macos-15
+            suffix: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and pkg-config
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang cmake pkg-config curl patchelf
+      - name: Install SDL3 and pkg-config
+        if: runner.os == 'macOS'
+        run: brew install sdl3 pkg-config
+      - name: Install Blood 0.0.23
+        run: bash tools/install-blood.sh
+      - name: Assert tag matches package version
+        run: |
+          pkg_version="$(awk '/version:/ { gsub(/"/, "", $2); print $2; exit }' package.blood)"
+          test "v$pkg_version" = "$GITHUB_REF_NAME"
+      - name: Build and test
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          ./dev lint
+          ./dev check
+          ./dev build
+          ./dev test
+          pkg_version="$(sed -n 's/.*version: *"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          ./bin/nes.blood --version | grep -qx "nes.blood $pkg_version"
+      - name: Pack archive (bundles SDL3)
+        run: |
+          name="nes.blood-${GITHUB_REF_NAME}-${{ matrix.suffix }}"
+          bash tools/package-release.sh "$name"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.suffix }}
+          path: ${{ env.ARCHIVE }}
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd dist
+          shasum -a 256 *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS.txt --notes-file CHANGELOG.md --title "$GITHUB_REF_NAME" || \
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS.txt --clobber

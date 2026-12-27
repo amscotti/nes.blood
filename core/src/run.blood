@@ -1,0 +1,35 @@
+namespace nes
+
+pub fn Machine.run_one_frame(mut m: Machine) {
+    let start = m.ppu.frame
+    while m.ppu.frame == start {
+        m.step()
+    }
+}
+
+pub fn Machine.apply_input(mut m: Machine, spans: Vec<InputSpan>, frame: u64) {
+    m.set_buttons(1, buttons_at(spans, frame, 1))
+    m.set_buttons(2, buttons_at(spans, frame, 2))
+}
+
+pub fn blargg_text(m: Machine) -> str {
+    let out = std.bytes.Bytes.new()
+    let addr: u16 = 0x6004
+    while addr < 0x8000 {
+        let b = m.cart.cpu_read(addr) ?? 0
+        if b == 0 {
+            break
+        }
+        if b >= 0x20 && b < 0x7F {
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_byte(b)
+        }
+        addr += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn blargg_ready(m: Machine) -> bool {
+    (m.cart.cpu_read(0x6001) ?? 0) == 0xDE && (m.cart.cpu_read(0x6002) ?? 0) == 0xB0 && (m.cart.cpu_read(0x6003) ?? 0) == 0x61
+}

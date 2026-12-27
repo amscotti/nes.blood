@@ -1,0 +1,23 @@
+namespace nes
+
+pub fn encode_wav(samples: [i16]) -> Vec<u8> {
+    let data_len = samples.len() * 2
+    let out = std.bytes.Bytes.with_capacity(44 + data_len)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + data_len).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(48000)
+    out.push_u32_le(96000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data_len.to_u32())
+    for s in samples {
+        out.push_u16_le(s.to_u16())
+    }
+    out.into_vec()
+}

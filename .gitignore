@@ -1,0 +1,34 @@
+# Downloaded test ROMs, logs, and game images (fetched by kit/roms/fetch.sh)
+kit/roms/**/*.nes
+kit/roms/**/*.NES
+kit/roms/**/*.log
+kit/roms/**/*.sav
+kit/roms/games/
+
+# Vendored SDL3 headers copied by setup-sdl3.sh
+vendor/
+
+# Build outputs and local logs
+bin/
+*.o
+*.so
+COMMITS.txt
+
+# Blood workspace cache lives outside the tree; ignore a local store if created
+.blood/
+blood-cache/
+
+# Screenshots, local captures, and save files from play mode
+screenshots/
+*.png
+!docs/nes.blood.png
+*.wav
+*.state
+*.sav
+*.bnes
+*.tmp
+
+# Editor
+.idea/
+.vscode/
+*~

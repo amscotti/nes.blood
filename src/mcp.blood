@@ -1,0 +1,916 @@
+namespace nes
+
+pub struct Session {
+    pub loaded: bool
+    pub machine: Machine
+    pub rom_name: str
+    pub profile: Profile
+    pub slots: Vec<Option<Vec<u8>>>
+    pub rewind: Rewind
+    pub sram_path: str
+    pub palette: Vec<u8>
+}
+
+@derive(Copy)
+pub struct McpStep {
+    pub frames: u64
+    pub buttons: u8
+    pub player: u8
+}
+
+pub enum PreparedSteps {
+    NotApplicable,
+    Ready { id: str, mode: str, steps: Vec<McpStep> },
+}
+
+pub fn Session.new() -> Session {
+    let slots: Vec<Option<Vec<u8>>> = []
+    let i: u8 = 0
+    while i < 10 {
+        slots.push(.None)
+        i += 1
+    }
+    Session {
+        loaded: false,
+        machine: Machine.power_on(Cart.empty()),
+        rom_name: "",
+        profile: Profile.empty(),
+        slots,
+        rewind: Rewind.for_seconds(10),
+        sram_path: "",
+        palette: default_palette(),
+    }
+}
+
+priv fn battery_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 4)
+    out.push_str(rom_stem(path))
+    out.push_str(".sav")
+    out.into_str_lossy()
+}
+
+priv fn session_sav_path(s: Session) -> str {
+    if s.sram_path.is_empty() {
+        battery_path(s.rom_name)
+    } else {
+        s.sram_path.clone()
+    }
+}
+
+priv fn sav_path_for_rom(rom_path: str, sram_override: str) -> str {
+    if sram_override.is_empty() {
+        battery_path(rom_path)
+    } else {
+        sram_override.clone()
+    }
+}
+
+priv fn flush_session_battery(mut s: Session) needs { std.sys.Fs } {
+    let (err, _) = flush_session_battery_result(mut s)
+    let _ = err
+}
+
+priv fn flush_session_battery_result(mut s: Session) -> (str, bool) needs { std.sys.Fs } {
+    if !s.loaded || !s.machine.cart.battery || !s.machine.cart.prg_ram_dirty {
+        return ("", false)
+    }
+    let path = session_sav_path(s)
+    try {
+        write_file_atomic(path, s.machine.cart.prg_ram)?
+        s.machine.cart.prg_ram_dirty = false
+        ("", true)
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            let _ = kind
+            let msg = std.bytes.Bytes.with_capacity(failed.len() + 32)
+            msg.push_str("could not write battery save: ")
+            msg.push_str(failed)
+            (msg.into_str_lossy(), false)
+        },
+    }
+}
+
+pub fn Session.resolved_sav_path(s: Session) -> str {
+    session_sav_path(s)
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(id.len() + message.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":\"")
+    push_json_escaped(mut out, message)
+    out.push_str("\"}}")
+    out.into_str_lossy()
+}
+
+priv fn rpc_result(id: str, result: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(id.len() + result.len() + 40)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"result\":")
+    out.push_str(result)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn tool_text(text: str, err: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":\"")
+    push_json_escaped(mut out, text)
+    out.push_str("\"}],\"isError\":")
+    out.push_str(if err { "true" } else { "false" })
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn id_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+        out.push_byte('"')
+        push_json_escaped(mut out, s)
+        out.push_byte('"')
+        out.into_str_lossy()
+    } else if v.as_i64() is .Some(n) {
+        let out = std.bytes.Bytes.with_capacity(24)
+        out.push_i64(n)
+        out.into_str_lossy()
+    } else {
+        "null"
+    }
+}
+
+priv fn need_machine(s: Session) -> bool {
+    s.loaded
+}
+
+priv fn parse_step_args(args: Option<view std.json.Value>) -> Option<(str, McpStep)> {
+    let frames = arg_u64(args, "frames", 0)
+    if frames < 1 || frames > 600 {
+        return .None
+    }
+    let mode = observe_mode(args, "observe")
+    if mode.is_empty() {
+        return .None
+    }
+    let bits = try {
+        parse_buttons(button_text(args)?)?
+    } catch {
+        InputError { message } => {
+            let _ = message
+            return .None
+        },
+    }
+    let player = try {
+        player_number(args)?
+    } catch {
+        InputError { message } => {
+            let _ = message
+            return .None
+        },
+    }
+    .Some((mode, McpStep { frames, buttons: bits, player }))
+}
+
+priv fn parse_sequence_args(args: Option<view std.json.Value>) -> Option<(str, Vec<McpStep>)> {
+    let a = args ?? return .None
+    let steps = a.get_view("steps") ?? return .None
+    if !steps.is_array() {
+        return .None
+    }
+    let mode = observe_mode(args, "observe")
+    if mode.is_empty() {
+        return .None
+    }
+    let out: Vec<McpStep> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at_view(i) ?? return .None
+        let frames = if step.get_view("frames") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        if frames < 1 || frames > 600 {
+            return .None
+        }
+        total += frames
+        if total > 3600 {
+            return .None
+        }
+        let buttons = if step.get_view("buttons") is .Some(v) {
+            if v.as_str() is .Some(text) {
+                text
+            } else {
+                return .None
+            }
+        } else {
+            ""
+        }
+        let bits = try {
+            parse_buttons(buttons)?
+        } catch {
+            InputError { message } => {
+                let _ = message
+                return .None
+            },
+        }
+        let player = step_player(step) ?? return .None
+        out.push(McpStep { frames, buttons: bits, player })
+        i += 1
+    }
+    .Some((mode, out))
+}
+
+pub fn Session.prepare_window_steps(s: Session, line: str) -> PreparedSteps {
+    if !s.loaded {
+        return .NotApplicable
+    }
+    let v = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return .NotApplicable,
+    }
+    let is_obj = match v {
+        .Object { .. } => true,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+    if !is_obj {
+        return .NotApplicable
+    }
+    let id_opt = v.get_view("id")
+    if id_opt is .None {
+        return .NotApplicable
+    }
+    let id = if id_opt is .Some(i) { id_text(i) } else { "null" }
+    let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method != "tools/call" {
+        return .NotApplicable
+    }
+    let p = v.get_view("params") ?? return .NotApplicable
+    let name = if p.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+    let args = p.get_view("arguments")
+    if name == "step" {
+        if parse_step_args(args) is .Some((mode, step)) {
+            let steps: Vec<McpStep> = [step]
+            return .Ready { id, mode, steps }
+        }
+    } else if name == "play_sequence" {
+        if parse_sequence_args(args) is .Some((mode, steps)) {
+            return .Ready { id, mode, steps }
+        }
+    }
+    .NotApplicable
+}
+
+pub fn Session.finish_window_steps(mut s: Session, id: str, mode: str) -> str {
+    s.machine.set_buttons(1, 0)
+    s.machine.set_buttons(2, 0)
+    s.rewind.sync_tip(s.machine)
+    rpc_result(id, observe_payload(s, mode))
+}
+
+pub fn Session.handle(mut s: Session, line: str) -> str needs { std.sys.Fs } {
+    let v = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return rpc_error("null", -32700, "parse error"),
+    }
+    let object = match v {
+        .Object { .. } => true,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+    if !object {
+        return rpc_error("null", -32600, "request must be a JSON object")
+    }
+    // JSON-RPC 2.0 notifications omit "id" and must not receive a response.
+    let id_opt = v.get_view("id")
+    if id_opt is .None {
+        return ""
+    }
+    let id = if id_opt is .Some(i) { id_text(i) } else { "null" }
+    let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method == "initialize" {
+        return rpc_result(id, "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"nes.blood\",\"version\":\"1.0.0\"}}")
+    }
+    if method == "notifications/initialized" || method == "initialized" {
+        return ""
+    }
+    if method == "ping" {
+        return rpc_result(id, "{}")
+    }
+    if method == "tools/list" {
+        return rpc_result(id, tools_list())
+    }
+    if method == "tools/call" {
+        let p = v.get_view("params") ?? return rpc_result(id, tool_text("missing params", true))
+        let name = if p.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+        let args = p.get_view("arguments")
+        return rpc_result(id, s.call_tool(name, args))
+    }
+    rpc_error(id, -32601, "method not found")
+}
+
+priv fn tools_list() -> str {
+    "{\"tools\":[{\"name\":\"load_rom\",\"description\":\"Load an iNES, NES 2.0, or .zip ROM from a filesystem path. A .zip must contain a .nes entry. Optional profile is a JSON file that maps tiles to characters and names memory values. Optional sram_path overrides the battery .sav path. A wrong-size .sav returns an error. Replaces any ROM already loaded and starts from power-on.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"profile\":{\"type\":\"string\"},\"sram_path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"reset\",\"description\":\"Restart the loaded game from the power-on state. The frame counter returns to 0. Battery RAM is kept.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"step\",\"description\":\"Hold the listed buttons for 1 to 600 frames, then release them. buttons is a plus-separated list such as RIGHT+A. player is 1 or 2. observe is text, image, both, or none. Time only moves when a tool asks.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"},\"buttons\":{\"type\":\"string\"},\"player\":{\"type\":\"integer\"},\"observe\":{\"type\":\"string\"}},\"required\":[\"frames\"]}},{\"name\":\"play_sequence\",\"description\":\"Run several step objects in order. The total frame count must be at most 3600. observe applies to the final state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\"},\"observe\":{\"type\":\"string\"}},\"required\":[\"steps\"]}},{\"name\":\"observe\",\"description\":\"Look at the current frame without advancing time. mode is text, image, or both. Images are 256x240 PNG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"}}}},{\"name\":\"read_memory\",\"description\":\"Read up to 256 bytes of CPU address space without side effects. addr may be a number or a hex string.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{},\"length\":{\"type\":\"integer\"}},\"required\":[\"addr\",\"length\"]}},{\"name\":\"save_state\",\"description\":\"Save the full machine into memory slot 0 through 9.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot\":{\"type\":\"integer\"}},\"required\":[\"slot\"]}},{\"name\":\"load_state\",\"description\":\"Restore memory slot 0 through 9. The slot must already hold a save.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot\":{\"type\":\"integer\"}},\"required\":[\"slot\"]}},{\"name\":\"save_state_file\",\"description\":\"Write a versioned BNES save-state file to path. The file records the ROM fingerprint and a payload checksum.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"load_state_file\",\"description\":\"Load a versioned BNES save-state file from path. Missing, truncated, corrupt, wrong-version, and wrong-ROM files return an error and leave the machine unchanged.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"rewind\",\"description\":\"Rewind by frames or by snapshot steps. frames rewinds that many emulated frames, rounded up to the capture stride. steps rewinds that many snapshots. The call is deterministic and returns the observation after the rewind.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"},\"steps\":{\"type\":\"integer\"},\"observe\":{\"type\":\"string\"}}}},{\"name\":\"add_cheat\",\"description\":\"Decode and enable a 6- or 8-letter Game Genie cheat code (case-insensitive, optional hyphens) on the loaded ROM.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"clear_cheats\",\"description\":\"Remove all active Game Genie cheat codes from the loaded ROM.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"list_cheats\",\"description\":\"List active Game Genie cheats as decoded addr, value, and optional compare entries.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"debug_state\",\"description\":\"Inspect CPU, PPU, and cartridge debug state without advancing time.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"status\",\"description\":\"Report whether a ROM is loaded, its name, mapper number, and the current frame.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+}
+
+priv fn observe_payload(s: Session, mode: str) -> str {
+    if !s.loaded {
+        return tool_text("no ROM loaded", true)
+    }
+    let m = s.machine
+    if mode != "text" && mode != "image" && mode != "both" && mode != "none" {
+        return tool_text("observe must be text, image, both, or none", true)
+    }
+    if mode == "none" {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("{\"frame\":")
+        out.push_u64(m.ppu.frame)
+        out.push_byte('}')
+        return tool_text(out.into_str_lossy(), false)
+    }
+    if mode == "image" {
+        let png = encode_png(frame_rgb_with(m.ppu.fb, m.ppu.scanline_emph, s.palette))
+        let b64 = std.enc.base64_str(png, std.enc.Base64.Standard)
+        let out = std.bytes.Bytes.with_capacity(b64.len() + 96)
+        out.push_str("{\"content\":[{\"type\":\"image\",\"data\":\"")
+        out.push_str(b64)
+        out.push_str("\",\"mimeType\":\"image/png\"}],\"isError\":false}")
+        return out.into_str_lossy()
+    }
+    let text = text_observation(m, s.profile)
+    if mode == "both" {
+        let png = encode_png(frame_rgb_with(m.ppu.fb, m.ppu.scanline_emph, s.palette))
+        let b64 = std.enc.base64_str(png, std.enc.Base64.Standard)
+        let out = std.bytes.Bytes.with_capacity(text.len() + b64.len() + 140)
+        out.push_str("{\"content\":[{\"type\":\"text\",\"text\":\"")
+        push_json_escaped(mut out, text)
+        out.push_str("\"},{\"type\":\"image\",\"data\":\"")
+        out.push_str(b64)
+        out.push_str("\",\"mimeType\":\"image/png\"}],\"isError\":false}")
+        return out.into_str_lossy()
+    }
+    tool_text(text, false)
+}
+
+priv fn arg_u64(args: Option<view std.json.Value>, key: str, fallback: u64) -> u64 {
+    let a = args ?? return fallback
+    if a.get_view(key) is .Some(v) {
+        v.as_u64() ?? fallback
+    } else {
+        fallback
+    }
+}
+
+priv fn arg_str(args: Option<view std.json.Value>, key: str) -> str {
+    let a = args ?? return ""
+    if a.get_view(key) is .Some(v) {
+        v.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn present(args: Option<view std.json.Value>, key: str) -> bool {
+    let a = args ?? return false
+    a.get_view(key) is .Some(_)
+}
+
+priv fn observe_mode(args: Option<view std.json.Value>, key: str) -> str {
+    if !present(args, key) {
+        return "text"
+    }
+    let mode = arg_str(args, key)
+    if mode == "text" || mode == "image" || mode == "both" || mode == "none" {
+        mode
+    } else {
+        ""
+    }
+}
+
+priv fn button_text(args: Option<view std.json.Value>) -> str fails { InputError } {
+    if !present(args, "buttons") {
+        return ""
+    }
+    let a = args ?? return ""
+    if a.get_view("buttons") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail InputError { message: "buttons must be a string" }
+}
+
+priv fn step_player(step: view std.json.Value) -> Option<u8> {
+    if step.get_view("player") is .Some(v) {
+        let n = v.as_u64() ?? return .None
+        if n == 1 || n == 2 {
+            return .Some(n.to_u8())
+        }
+        return .None
+    }
+    .Some(1)
+}
+
+priv fn player_number(args: Option<view std.json.Value>) -> u8 fails { InputError } {
+    if !present(args, "player") {
+        return 1
+    }
+    let n = arg_u64(args, "player", 0)
+    if n == 1 || n == 2 {
+        n.to_u8()
+    } else {
+        fail InputError { message: "player must be 1 or 2" }
+    }
+}
+
+priv fn copy_sav_bytes(mut m: Machine, data: [u8]) {
+    let i: u64 = 0
+    while i < data.len() {
+        m.cart.prg_ram[i] = data[i]
+        i += 1
+    }
+    m.cart.prg_ram_dirty = false
+}
+
+pub fn Session.call_tool(mut s: Session, name: str, args: Option<view std.json.Value>) -> str needs { std.sys.Fs } {
+    if name == "status" {
+        if !s.loaded {
+            return tool_text("{\"loaded\":false,\"name\":null,\"mapper\":null,\"frame\":0}", false)
+        }
+        let m = s.machine
+        let out = std.bytes.Bytes.with_capacity(s.rom_name.len() + 64)
+        out.push_str("{\"loaded\":true,\"name\":\"")
+        push_json_escaped(mut out, s.rom_name)
+        out.push_str("\",\"mapper\":")
+        out.push_u64(m.cart.mapper.to_u64())
+        out.push_str(",\"frame\":")
+        out.push_u64(m.ppu.frame)
+        out.push_byte('}')
+        return tool_text(out.into_str_lossy(), false)
+    }
+    if name == "load_rom" {
+        let path = arg_str(args, "path")
+        if path.is_empty() {
+            return tool_text("path is required", true)
+        }
+        // Build and validate everything into locals before mutating s.
+        let bytes = try {
+            read_rom_bytes(path)?
+        } catch {
+            std.sys.IoError { path: failed, kind } => {
+                let _ = kind
+                let msg = std.bytes.Bytes.with_capacity(failed.len() + 24)
+                msg.push_str("could not read ROM: ")
+                msg.push_str(failed)
+                return tool_text(msg.into_str_lossy(), true)
+            }
+            RomError { message } => return tool_text(message, true),
+        }
+        let cart = try {
+            Cart.load(bytes)?
+        } catch {
+            CartError { message } => return tool_text(message, true),
+        }
+        let next_machine = Machine.power_on(move cart)
+        let next_sram = arg_str(args, "sram_path")
+        let next_sav = sav_path_for_rom(path, next_sram)
+        let sav_data: Option<Vec<u8>> = .None
+        if next_machine.cart.battery {
+            let exists = std.sys.Fs.exists(next_sav) ?? false
+            if exists {
+                let data = std.sys.Fs.read(next_sav) ?? return tool_text("could not read battery save", true)
+                if data.len() != next_machine.cart.prg_ram.len() {
+                    let msg = std.bytes.Bytes.with_capacity(next_sav.len() + 48)
+                    msg.push_str("battery save size does not match PRG-RAM: ")
+                    msg.push_str(next_sav)
+                    return tool_text(msg.into_str_lossy(), true)
+                }
+                sav_data = .Some(data)
+            }
+        }
+        let profile_path = arg_str(args, "profile")
+        let next_profile = if !profile_path.is_empty() {
+            let text = std.sys.Fs.read(profile_path) ?? return tool_text("could not read profile", true)
+            let ps = try {
+                std.bytes.Bytes.from_vec(text).to_str()?
+            } catch {
+                std.Malformed { at } => {
+                    let _ = at
+                    return tool_text("bad profile", true)
+                },
+            }
+            try {
+                load_profile(ps)?
+            } catch {
+                std.json.Bad { .. } => return tool_text("bad profile", true),
+                std.Malformed { at } => {
+                    let _ = at
+                    return tool_text("bad profile", true)
+                },
+            }
+        } else {
+            Profile.empty()
+        }
+        let prev_sav = if s.loaded { session_sav_path(s) } else { "" }
+        let (flush_err, flushed) = flush_session_battery_result(mut s)
+        if !flush_err.is_empty() {
+            return tool_text(flush_err, true)
+        }
+        if next_machine.cart.battery {
+            if flushed && next_sav == prev_sav && s.machine.cart.prg_ram.len() == next_machine.cart.prg_ram.len() {
+                copy_sav_bytes(mut next_machine, s.machine.cart.prg_ram)
+            } else if sav_data is .Some(data) {
+                copy_sav_bytes(mut next_machine, data)
+            }
+        }
+        s.machine = move next_machine
+        s.loaded = true
+        s.rom_name = path
+        s.sram_path = next_sram
+        s.profile = next_profile
+        s.rewind.clear()
+        let si: u64 = 0
+        while si < s.slots.len() {
+            s.slots[si] = .None
+            si += 1
+        }
+        return tool_text("{\"ok\":true}", false)
+    }
+    if !need_machine(s) {
+        return tool_text("no ROM loaded", true)
+    }
+    if name == "reset" {
+        flush_session_battery(mut s)
+        s.machine.power_cycle()
+        s.rewind.clear()
+        return tool_text("{\"ok\":true}", false)
+    }
+    if name == "observe" {
+        let mode = observe_mode(args, "mode")
+        if mode.is_empty() {
+            return tool_text("observe must be text, image, both, or none", true)
+        }
+        return observe_payload(s, mode)
+    }
+    if name == "step" {
+        let frames = arg_u64(args, "frames", 0)
+        if frames < 1 || frames > 600 {
+            return tool_text("frames must be 1 to 600", true)
+        }
+        let mode = observe_mode(args, "observe")
+        if mode.is_empty() {
+            return tool_text("observe must be text, image, both, or none", true)
+        }
+        let bits = try {
+            parse_buttons(button_text(args)?)?
+        } catch {
+            InputError { message } => return tool_text(message, true),
+        }
+        let player = try {
+            player_number(args)?
+        } catch {
+            InputError { message } => return tool_text(message, true),
+        }
+        s.machine.set_buttons(player, bits)
+        let i: u64 = 0
+        while i < frames {
+            s.machine.run_one_frame()
+            s.rewind.note_frame(s.machine)
+            i += 1
+        }
+        s.machine.set_buttons(player, 0)
+        s.rewind.sync_tip(s.machine)
+        return observe_payload(s, mode)
+    }
+    if name == "save_state" {
+        let slot = arg_u64(args, "slot", 99)
+        if slot > 9 {
+            return tool_text("slot must be 0 to 9", true)
+        }
+        s.slots[slot] = .Some(s.machine.save_bytes())
+        return tool_text("{\"ok\":true}", false)
+    }
+    if name == "load_state" {
+        let slot = arg_u64(args, "slot", 99)
+        if slot > 9 {
+            return tool_text("slot must be 0 to 9", true)
+        }
+        if s.slots[slot] is .None {
+            return tool_text("slot is empty", true)
+        }
+        if s.slots[slot] is .Some(data) {
+            if !s.machine.try_load_bytes(move data.clone()) {
+                return tool_text("slot data is corrupt", true)
+            }
+        }
+        s.rewind.clear()
+        return tool_text("{\"ok\":true}", false)
+    }
+    if name == "save_state_file" {
+        let path = arg_str(args, "path")
+        if path.is_empty() {
+            return tool_text("path is required", true)
+        }
+        try {
+            std.sys.Fs.write(path, s.machine.save_state_file())?
+        } catch {
+            std.sys.IoError { path: failed, kind } => {
+                let _ = failed
+                let _ = kind
+                return tool_text("could not write save state", true)
+            },
+        }
+        return tool_text("{\"ok\":true}", false)
+    }
+    if name == "load_state_file" {
+        let path = arg_str(args, "path")
+        if path.is_empty() {
+            return tool_text("path is required", true)
+        }
+        let exists = std.sys.Fs.exists(path) ?? false
+        if !exists {
+            return tool_text("save state file is missing", true)
+        }
+        let data = std.sys.Fs.read(path) ?? return tool_text("could not read save state", true)
+        let ok = try {
+            s.machine.load_state_file(data)?
+        } catch {
+            StateError { message } => return tool_text(message, true),
+        }
+        if !ok {
+            return tool_text("save state payload is corrupt", true)
+        }
+        s.rewind.clear()
+        return tool_text("{\"ok\":true}", false)
+    }
+    if name == "rewind" {
+        let has_frames = present(args, "frames")
+        let has_steps = present(args, "steps")
+        if has_frames == has_steps {
+            return tool_text("rewind needs exactly one of frames or steps", true)
+        }
+        let mode = observe_mode(args, "observe")
+        if mode.is_empty() {
+            return tool_text("observe must be text, image, both, or none", true)
+        }
+        if has_frames {
+            let frames = arg_u64(args, "frames", 0)
+            if frames < 1 || frames > 3600 {
+                return tool_text("frames must be 1 to 3600", true)
+            }
+            if s.rewind.count == 0 {
+                return tool_text("rewind history is empty", true)
+            }
+            let _ = s.rewind.frames_back(mut s.machine, frames)
+        } else {
+            let steps = arg_u64(args, "steps", 0)
+            if steps < 1 || steps > 1800 {
+                return tool_text("steps must be 1 to 1800", true)
+            }
+            let tip_is_live = s.rewind.tip_live && s.machine.ppu.frame == s.rewind.tip_frame && s.machine.cpu.cycles == s.rewind.tip_cycles
+            let available = if tip_is_live && s.rewind.count > 0 { s.rewind.count - 1 } else { s.rewind.count }
+            if steps > available {
+                return tool_text("rewind history is shorter than the requested steps", true)
+            }
+            let i: u64 = 0
+            while i < steps {
+                if !s.rewind.step_back(mut s.machine) {
+                    return tool_text("rewind history is empty", true)
+                }
+                i += 1
+            }
+        }
+        return observe_payload(s, mode)
+    }
+    if name == "read_memory" {
+        let length = arg_u64(args, "length", 0)
+        if length == 0 || length > 256 {
+            return tool_text("length must be 1 to 256", true)
+        }
+        let addr = parse_addr(args)
+        if addr is .None {
+            return tool_text("addr must be an integer or hex string", true)
+        }
+        let base = addr ?? 0
+        if base.to_u64() + length > 65536 {
+            return tool_text("read is past the end of memory", true)
+        }
+        if s.loaded {
+            let m = s.machine
+            let out = std.bytes.Bytes.with_capacity(length * 4 + 32)
+            out.push_str("{\"addr\":")
+            out.push_u64(base.to_u64())
+            out.push_str(",\"bytes\":[")
+            let i: u64 = 0
+            while i < length {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                let at = (base.to_u64() + i).to_u16()
+                out.push_u64(m.inspect(at).to_u64())
+                i += 1
+            }
+            out.push_str("]}")
+            return tool_text(out.into_str_lossy(), false)
+        }
+    }
+    if name == "add_cheat" {
+        let code = arg_str(args, "code")
+        if code.is_empty() {
+            return tool_text("code is required", true)
+        }
+        let cheat = try {
+            decode_game_genie(code)?
+        } catch {
+            CheatError { message } => return tool_text(message, true),
+        }
+        s.machine.cart.cheats.push(cheat)
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_str("{\"ok\":true,\"count\":")
+        out.push_u64(s.machine.cart.cheats.len())
+        out.push_byte('}')
+        return tool_text(out.into_str_lossy(), false)
+    }
+    if name == "clear_cheats" {
+        s.machine.cart.cheats.clear()
+        return tool_text("{\"ok\":true,\"count\":0}", false)
+    }
+    if name == "list_cheats" {
+        let cheats = s.machine.cart.cheats
+        let out = std.bytes.Bytes.with_capacity(64 + cheats.len() * 48)
+        out.push_str("{\"count\":")
+        out.push_u64(cheats.len())
+        out.push_str(",\"cheats\":[")
+        let ci: u64 = 0
+        while ci < cheats.len() {
+            if ci > 0 {
+                out.push_byte(',')
+            }
+            let cheat = cheats[ci]
+            out.push_str("{\"addr\":")
+            out.push_u64(cheat.addr.to_u64())
+            out.push_str(",\"value\":")
+            out.push_u64(cheat.value.to_u64())
+            out.push_str(",\"compare\":")
+            if cheat.compare is .Some(v) {
+                out.push_u64(v.to_u64())
+            } else {
+                out.push_str("null")
+            }
+            out.push_byte('}')
+            ci += 1
+        }
+        out.push_str("]}")
+        return tool_text(out.into_str_lossy(), false)
+    }
+    if name == "debug_state" {
+        let m = s.machine
+        let mirror_str = match m.cart.mirror {
+            .Horizontal => "horizontal",
+            .Vertical => "vertical",
+            .Single0 => "single0",
+            .Single1 => "single1",
+            .Four => "four",
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"cpu\":{\"pc\":")
+        out.push_u64(m.cpu.pc.to_u64())
+        out.push_str(",\"a\":")
+        out.push_u64(m.cpu.a.to_u64())
+        out.push_str(",\"x\":")
+        out.push_u64(m.cpu.x.to_u64())
+        out.push_str(",\"y\":")
+        out.push_u64(m.cpu.y.to_u64())
+        out.push_str(",\"sp\":")
+        out.push_u64(m.cpu.sp.to_u64())
+        out.push_str(",\"p\":")
+        out.push_u64(m.cpu.p.to_u64())
+        out.push_str(",\"cycles\":")
+        out.push_u64(m.cpu.cycles)
+        out.push_str("},\"ppu\":{\"scanline\":")
+        out.push_u64(m.ppu.scanline.to_u64())
+        out.push_str(",\"dot\":")
+        out.push_u64(m.ppu.dot.to_u64())
+        out.push_str(",\"frame\":")
+        out.push_u64(m.ppu.frame)
+        out.push_str(",\"ctrl\":")
+        out.push_u64(m.ppu.ctrl.to_u64())
+        out.push_str(",\"mask\":")
+        out.push_u64(m.ppu.mask.to_u64())
+        out.push_str(",\"status\":")
+        out.push_u64(m.ppu.status.to_u64())
+        out.push_str(",\"v\":")
+        out.push_u64(m.ppu.v.to_u64())
+        out.push_str(",\"t\":")
+        out.push_u64(m.ppu.t.to_u64())
+        out.push_str(",\"fine_x\":")
+        out.push_u64(m.ppu.fine_x.to_u64())
+        out.push_str("},\"cart\":{\"mapper\":")
+        out.push_u64(m.cart.mapper.to_u64())
+        out.push_str(",\"submapper\":")
+        out.push_u64(m.cart.submapper.to_u64())
+        out.push_str(",\"mirror\":\"")
+        out.push_str(mirror_str)
+        out.push_str("\",\"irq\":")
+        out.push_str(if m.cart.irq() { "true" } else { "false" })
+        out.push_str(",\"cheats\":")
+        out.push_u64(m.cart.cheats.len())
+        out.push_str("}}")
+        return tool_text(out.into_str_lossy(), false)
+    }
+    if name == "play_sequence" {
+        return s.play_sequence(args)
+    }
+    tool_text("unknown tool", true)
+}
+
+priv fn parse_addr(args: Option<view std.json.Value>) -> Option<u16> {
+    let a = args ?? return .None
+    if a.get_view("addr") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            if n > 0xFFFF {
+                return .None
+            }
+            return .Some(n.to_u16())
+        }
+        if v.as_str() is .Some(s) {
+            let parsed = try {
+                parse_hex_flex_addr(s)?
+            } catch {
+                std.Malformed { at } => {
+                    let _ = at
+                    return .None
+                },
+            }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_flex_addr(s: str) -> u16 fails { std.Malformed } {
+    let t = std.text.trim(s)
+    if std.text.starts_with(t, "0x") || std.text.starts_with(t, "0X") {
+        parse_hex_u16(t[2..])?
+    } else {
+        parse_hex_u16(t)?
+    }
+}
+
+priv fn Session.play_sequence(mut s: Session, args: Option<view std.json.Value>) -> str {
+    let a = args ?? return tool_text("steps is required", true)
+    let steps = a.get_view("steps") ?? return tool_text("steps is required", true)
+    if !steps.is_array() {
+        return tool_text("steps must be an array", true)
+    }
+    let mode = observe_mode(args, "observe")
+    if mode.is_empty() {
+        return tool_text("observe must be text, image, both, or none", true)
+    }
+    let plan: Vec<McpStep> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < steps.len() {
+        let step = steps.at_view(i) ?? return tool_text("bad step", true)
+        let frames = if step.get_view("frames") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        if frames < 1 || frames > 600 {
+            return tool_text("each step needs frames from 1 to 600", true)
+        }
+        total += frames
+        if total > 3600 {
+            return tool_text("play_sequence is limited to 3600 frames", true)
+        }
+        let buttons = if step.get_view("buttons") is .Some(v) {
+            if v.as_str() is .Some(text) {
+                text
+            } else {
+                return tool_text("buttons must be a string", true)
+            }
+        } else {
+            ""
+        }
+        let bits = try {
+            parse_buttons(buttons)?
+        } catch {
+            InputError { message } => return tool_text(message, true),
+        }
+        let player = step_player(step) ?? return tool_text("player must be 1 or 2", true)
+        plan.push(McpStep { frames, buttons: bits, player })
+        i += 1
+    }
+    for st in plan {
+        s.machine.set_buttons(st.player, st.buttons)
+        let f: u64 = 0
+        while f < st.frames {
+            s.machine.run_one_frame()
+            s.rewind.note_frame(s.machine)
+            f += 1
+        }
+        s.machine.set_buttons(1, 0)
+        s.machine.set_buttons(2, 0)
+    }
+    s.machine.set_buttons(1, 0)
+    s.rewind.sync_tip(s.machine)
+    observe_payload(s, mode)
+}

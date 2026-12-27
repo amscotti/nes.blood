@@ -1,0 +1,71 @@
+namespace nes
+
+@derive(Copy, Eq)
+pub struct Cheat {
+    pub addr: u16
+    pub value: u8
+    pub compare: Option<u8>
+}
+
+pub struct CheatError {
+    pub message: str
+}
+
+priv fn gg_nibble(b: u8) -> Option<u8> {
+    let ch = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    match ch {
+        'A' => .Some(0),
+        'P' => .Some(1),
+        'Z' => .Some(2),
+        'L' => .Some(3),
+        'G' => .Some(4),
+        'I' => .Some(5),
+        'T' => .Some(6),
+        'Y' => .Some(7),
+        'E' => .Some(8),
+        'O' => .Some(9),
+        'X' => .Some(10),
+        'U' => .Some(11),
+        'K' => .Some(12),
+        'S' => .Some(13),
+        'V' => .Some(14),
+        'N' => .Some(15),
+        _ => .None,
+    }
+}
+
+pub fn decode_game_genie(code: str) -> Cheat fails { CheatError } {
+    let n: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let len: u64 = 0
+    let bytes: [u8] = code.trim()
+    for b in bytes {
+        if b == '-' || b == ' ' {
+            continue
+        }
+        if len >= 8 {
+            fail CheatError { message: "Game Genie code must be 6 or 8 letters" }
+        }
+        let nib = gg_nibble(b) ?? fail CheatError { message: "invalid Game Genie character" }
+        n[len] = nib
+        len += 1
+    }
+    if len != 6 && len != 8 {
+        fail CheatError { message: "Game Genie code must be 6 or 8 letters" }
+    }
+    let addr: u16 = 0x8000
+        | ((n[3] & 7).to_u16() << 12)
+        | ((n[5] & 7).to_u16() << 8)
+        | ((n[4] & 8).to_u16() << 8)
+        | ((n[2] & 7).to_u16() << 4)
+        | ((n[1] & 8).to_u16() << 4)
+        | (n[4] & 7).to_u16()
+        | (n[3] & 8).to_u16()
+    if len == 6 {
+        let value: u8 = ((n[1] & 7) << 4) | ((n[0] & 8) << 4) | (n[0] & 7) | (n[5] & 8)
+        Cheat { addr, value, compare: .None }
+    } else {
+        let value: u8 = ((n[1] & 7) << 4) | ((n[0] & 8) << 4) | (n[0] & 7) | (n[7] & 8)
+        let cmp: u8 = ((n[7] & 7) << 4) | ((n[6] & 8) << 4) | (n[6] & 7) | (n[5] & 8)
+        Cheat { addr, value, compare: .Some(cmp) }
+    }
+}

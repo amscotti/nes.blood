@@ -1,0 +1,24 @@
+Package {
+    name: "nes.blood"
+    version: "1.0.0"
+    src: "src"
+    entry: "nes.main"
+    deps: [
+        Dep { name: "nes_core", source: .Path { path: "core" } }
+    ]
+    ffi: Ffi {
+        symbols: ["nes_sdl_*"]
+        linux: Link {
+            c_sources: ["native/sdl_glue.c"]
+            include_dirs: ["vendor/include"]
+            libs: ["SDL3"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+        macos: Link {
+            c_sources: ["native/sdl_glue.c"]
+            include_dirs: ["vendor/include"]
+            libs: ["SDL3"]
+            ld_flags: ["-L/usr/local/lib", "-L/opt/homebrew/lib", "-Wl,-rpath,@loader_path/../lib", "-Wl,-rpath,/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
+}

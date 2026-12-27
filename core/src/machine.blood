@@ -1,0 +1,254 @@
+namespace nes
+
+@derive(Copy)
+pub struct Pad {
+    pub buttons: u8
+    pub shift: u8
+    pub strobe: bool
+}
+
+pub struct Machine {
+    pub cpu: Cpu
+    pub ppu: Ppu
+    pub apu: Apu
+    pub cart: Cart
+    pub ram: Vec<u8>
+    pub open_bus: u8
+    pub pad1: Pad
+    pub pad2: Pad
+    pub dma_page: u8
+    pub odd_cpu: bool
+    pub nmi_after_two_dots: bool
+    pub irq_after_two_dots: bool
+}
+
+priv fn ram_zeros(n: u64) -> Vec<u8> {
+    let z: u8 = 0
+    Vec.filled(n, z)
+}
+
+pub fn Machine.power_on(move cart: Cart) -> Machine {
+    let m = Machine {
+        cpu: Cpu.power_on(),
+        ppu: Ppu.power_on(),
+        apu: Apu.power_on(),
+        cart,
+        ram: ram_zeros(2048),
+        open_bus: 0,
+        pad1: Pad { buttons: 0, shift: 0, strobe: false },
+        pad2: Pad { buttons: 0, shift: 0, strobe: false },
+        dma_page: 0,
+        odd_cpu: true,
+        nmi_after_two_dots: false,
+        irq_after_two_dots: false,
+    }
+    let lo = m.peek(0xFFFC)
+    let hi = m.peek(0xFFFD)
+    m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+    m
+}
+
+pub fn Machine.tick(mut m: Machine) {
+    m.dot_clock()
+    m.nmi_after_two_dots = m.cpu.nmi_pending
+    m.irq_after_two_dots = m.irq_line()
+    m.dot_clock()
+    m.dot_clock()
+    m.finish_cycle()
+}
+
+pub fn Machine.dot_clock(mut m: Machine) {
+    m.ppu.step(mut m.cart)
+    if m.ppu.take_nmi() {
+        m.cpu.nmi_pending = true
+    }
+}
+
+@overflow(wrap)
+pub fn Machine.finish_cycle(mut m: Machine) {
+    m.apu.step()
+    m.cpu.cycles += 1
+    m.odd_cpu = !m.odd_cpu
+}
+
+pub fn Machine.peek(m: Machine, addr: u16) -> u8 {
+    if addr < 0x2000 {
+        m.ram[(addr & 0x07FF).to_u64()]
+    } else if addr < 0x4000 {
+        // side-effect free view of PPU regs is incomplete; used by the tracer
+        m.open_bus
+    } else if addr < 0x4020 {
+        // nestest.log prints $FF for reads of the APU and I/O ports
+        0xFF
+    } else {
+        m.cart.cpu_read(addr) ?? m.open_bus
+    }
+}
+
+@overflow(wrap)
+pub fn Machine.read(mut m: Machine, addr: u16) -> u8 {
+    m.tick()
+    let v = if addr < 0x2000 {
+        m.ram[(addr & 0x07FF).to_u64()]
+    } else if addr < 0x4000 {
+        let reg = (addr & 7).to_u8()
+        let v = m.ppu.cpu_read(mut m.cart, reg)
+        if reg == 2 && m.ppu.scanline == 241 && m.ppu.dot <= 3 {
+            m.cpu.nmi_pending = false
+        }
+        v
+    } else if addr == 0x4015 {
+        let v = m.apu.read_status()
+        (v & 0xDF) | (m.open_bus & 0x20)
+    } else if addr == 0x4016 {
+        let bit = if m.pad1.strobe {
+            m.pad1.buttons & 1
+        } else {
+            let b = m.pad1.shift & 1
+            m.pad1.shift = (m.pad1.shift >> 1) | 0x80
+            b
+        }
+        (m.open_bus & 0xE0) | bit
+    } else if addr == 0x4017 {
+        let bit = if m.pad2.strobe {
+            m.pad2.buttons & 1
+        } else {
+            let b = m.pad2.shift & 1
+            m.pad2.shift = (m.pad2.shift >> 1) | 0x80
+            b
+        }
+        (m.open_bus & 0xE0) | bit
+    } else if addr < 0x4020 {
+        m.open_bus
+    } else {
+        m.cart.cpu_read(addr) ?? m.open_bus
+    }
+    m.open_bus = v
+    v
+}
+
+pub fn Machine.write(mut m: Machine, addr: u16, value: u8) {
+    m.dot_clock()
+    m.nmi_after_two_dots = m.cpu.nmi_pending
+    m.irq_after_two_dots = m.irq_line()
+    m.apply_write(addr, value)
+    m.dot_clock()
+    m.dot_clock()
+    m.finish_cycle()
+    if addr == 0x4014 {
+        m.oam_dma()
+    }
+}
+
+priv fn Machine.apply_write(mut m: Machine, addr: u16, value: u8) {
+    m.open_bus = value
+    if addr < 0x2000 {
+        m.ram[(addr & 0x07FF).to_u64()] = value
+    } else if addr < 0x4000 {
+        m.ppu.cpu_write(mut m.cart, (addr & 7).to_u8(), value)
+    } else if addr == 0x4014 {
+        m.dma_page = value
+    } else if addr == 0x4016 {
+        let strobe = (value & 1) != 0
+        m.pad1.strobe = strobe
+        m.pad2.strobe = strobe
+        if strobe {
+            m.pad1.shift = m.pad1.buttons
+            m.pad2.shift = m.pad2.buttons
+        }
+    } else if addr < 0x4018 {
+        m.apu.write(addr, value)
+    } else {
+        m.cart.cpu_write(addr, value, m.cpu.cycles)
+    }
+}
+
+@overflow(wrap)
+priv fn Machine.oam_dma(mut m: Machine) {
+    // Dummy read, then 256 pairs. Extra cycle on odd CPU cycles.
+    let _ = m.read(m.cpu.pc)
+    if m.odd_cpu {
+        m.tick()
+    }
+    let i: u16 = 0
+    while i < 256 {
+        let addr = ((m.dma_page.to_u16()) << 8) | i
+        let v = m.read(addr)
+        m.write(0x2004, v)
+        i += 1
+    }
+}
+
+pub fn Machine.dmc_dma(mut m: Machine) {
+    if !m.apu.dmc.dma_pending {
+        return
+    }
+    // Stall: dummy + get cycle. Extra if the get lands on a put.
+    m.tick()
+    let v = m.peek(m.apu.dmc.addr)
+    m.tick()
+    m.apu.dmc_fill(v)
+}
+
+pub fn Machine.irq_line(m: Machine) -> bool {
+    m.apu.irq() || m.cart.irq()
+}
+
+pub fn Machine.set_buttons(mut m: Machine, player: u8, buttons: u8) {
+    if player == 2 {
+        m.pad2.buttons = buttons
+        if m.pad2.strobe {
+            m.pad2.shift = buttons
+        }
+    } else {
+        m.pad1.buttons = buttons
+        if m.pad1.strobe {
+            m.pad1.shift = buttons
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Machine.reset(mut m: Machine) {
+    m.cpu.sp = m.cpu.sp - 3
+    m.cpu.p |= 0x04
+    m.cpu.p |= 0x20
+    let lo = m.peek(0xFFFC)
+    let hi = m.peek(0xFFFD)
+    m.cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+    let i: u8 = 0
+    while i < 7 {
+        m.tick()
+        i += 1
+    }
+    m.apu.write(0x4015, 0)
+    m.cpu.nmi_pending = false
+    m.cpu.jammed = false
+}
+
+pub fn Machine.power_cycle(mut m: Machine) {
+    // Power-on again. Battery RAM survives; everything else starts over.
+    let cart = std.mem.replace(mut m.cart, Cart.empty())
+    cart.state = MapperState.default_for_sub(cart.mapper, cart.submapper)
+    cart.mirror = cart.initial_mirror
+    cart.prg_ram_enable = true
+    cart.prg_ram_write = true
+    if !cart.battery {
+        let z: u8 = 0
+        cart.prg_ram = Vec.filled(cart.prg_ram.len(), z)
+        cart.prg_ram_dirty = false
+    }
+    if cart.chr_ram {
+        let z: u8 = 0
+        cart.chr = Vec.filled(cart.chr.len(), z)
+    }
+    m = Machine.power_on(move cart)
+}
+
+pub fn Machine.ram_crc(m: Machine) -> u32 {
+    std.hash.crc32(m.ram)
+}
+
+pub fn Machine.frame_crc(m: Machine) -> u32 {
+    std.hash.crc32(m.ppu.fb)
+}

@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and pkg-config
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang cmake pkg-config curl
+      - name: Install SDL3 and pkg-config
+        if: runner.os == 'macOS'
+        run: brew install sdl3 pkg-config
+      - name: Install Blood 0.0.23
+        run: bash tools/install-blood.sh
+      - name: Lint, check, build, and ROM-free tests
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          ./dev lint
+          ./dev check
+          ./dev build
+          ./dev test
+      - name: Conformance ROMs and bench
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          bash kit/roms/fetch.sh
+          ./dev test-roms
+          ./dev bench 120

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Project driver for nes.blood.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
+
+export PATH="${HOME}/.local/blood:${HOME}/.blood/bin:${PATH}"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.23}"
+
+CMD="${1:-}"
+shift || true
+
+START_SECS="$(date +%s)"
+case "$CMD" in
+  check|build|test|test-roms|bench|lint|format) LOG_CMD="$CMD" ;;
+  *) LOG_CMD="unknown" ;;
+esac
+trap 'code=$?; printf "{\"time\":\"%s\",\"command\":\"%s\",\"exit\":%s,\"seconds\":%s}\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$LOG_CMD" "$code" "$(( $(date +%s) - START_SECS ))" >> "$ROOT/build-log.jsonl" 2>/dev/null || true; exit "$code"' EXIT
+
+need_blood() {
+  if ! command -v blood >/dev/null 2>&1; then
+    echo "blood 0.0.23 is not on PATH. See README.md for the verified install steps." >&2
+    exit 1
+  fi
+}
+
+need_sdl() {
+  bash "$ROOT/setup-sdl3.sh"
+}
+
+usage() {
+  cat <<'EOF'
+usage: ./dev check|build|test|test-roms|bench|lint|format
+  check      typecheck and ownership
+  build      optimized release binary at bin/nes.blood
+  test       ROM-free unit tests and integration tests
+  test-roms  external conformance ROMs, skipped cleanly when they are absent
+  bench      headless speed/determinism over kit/roms/games (default 10000 frames)
+  lint       Blood lints
+  format     Blood lint --fix (this toolchain has no separate formatter)
+EOF
+}
+
+if [[ -z "$CMD" ]]; then
+  usage
+  exit 2
+fi
+
+need_blood
+
+case "$CMD" in
+  check)
+    need_sdl
+    blood check
+    ;;
+  build)
+    need_sdl
+    mkdir -p "$ROOT/bin"
+    blood build nes.main --release -o "$ROOT/bin/nes.blood"
+    ;;
+  test)
+    need_sdl
+    blood test --all-reaching
+    if [[ ! -x "$ROOT/bin/nes.blood" ]]; then
+      mkdir -p "$ROOT/bin"
+      blood build nes.main --release -o "$ROOT/bin/nes.blood"
+    fi
+    bash "$ROOT/tests/invalid_input.sh"
+    bash "$ROOT/tests/ship.sh"
+    ;;
+  test-roms)
+    if [[ ! -x "$ROOT/bin/nes.blood" ]]; then
+      echo "bin/nes.blood is missing; run ./dev build" >&2
+      exit 1
+    fi
+    if [[ ! -f "$ROOT/kit/roms/nestest.nes" ]]; then
+      echo "SKIP test-roms: external ROMs are not present. Run kit/roms/fetch.sh to enable this suite."
+      exit 0
+    fi
+    bash "$ROOT/tests/rom_suite.sh"
+    ;;
+  bench)
+    if [[ ! -x "$ROOT/bin/nes.blood" ]]; then
+      echo "bin/nes.blood is missing; run ./dev build" >&2
+      exit 1
+    fi
+    if [[ ! -f "$ROOT/kit/roms/games/2048.nes" ]]; then
+      echo "SKIP bench: external ROMs are not present. Run kit/roms/fetch.sh to enable this suite."
+      exit 0
+    fi
+    python3 - "$ROOT/bin/nes.blood" "$ROOT/kit/roms/games" "${1:-10000}" <<'PY'
+import glob, json, os, subprocess, sys, time
+nes, romdir, frames = sys.argv[1], sys.argv[2], int(sys.argv[3])
+print(f"{'rom':<14} {'fps':>8} {'cpu_cycles':>12} {'frame_crc32':>12} {'ram_crc32':>10}")
+for rom in sorted(glob.glob(os.path.join(romdir, "*.nes"))):
+    start = time.time()
+    out = subprocess.run([nes, "run", rom, "--frames", str(frames)], capture_output=True, text=True)
+    if out.returncode != 0:
+        print(f"{os.path.basename(rom):<14} ERROR {out.stderr.strip()}")
+        continue
+    stats = json.loads(out.stdout.strip().splitlines()[-1])
+    fps = frames / (time.time() - start)
+    print(f"{os.path.basename(rom):<14} {fps:>8.0f} {stats['cpu_cycles']:>12} {stats['frame_crc32']:>12} {stats['ram_crc32']:>10}")
+PY
+    ;;
+  lint)
+    blood lint
+    ;;
+  format)
+    blood lint --fix
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

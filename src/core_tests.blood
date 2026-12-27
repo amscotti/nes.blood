@@ -1,0 +1,1003 @@
+namespace nes
+
+priv fn nrom() -> Vec<u8> {
+    let rom: Vec<u8> = []
+    rom.push(0x4E)
+    rom.push(0x45)
+    rom.push(0x53)
+    rom.push(0x1A)
+    rom.push(1)
+    rom.push(1)
+    rom.push(0)
+    rom.push(0)
+    let i: u64 = 0
+    while i < 8 {
+        rom.push(0)
+        i += 1
+    }
+    // JMP $8000 at the start of the 16 KB PRG bank.
+    rom.push(0x4C)
+    rom.push(0x00)
+    rom.push(0x80)
+    i = 0
+    while i < 16377 {
+        rom.push(0)
+        i += 1
+    }
+    // Reset vector at PRG offset $3FFC, visible at $FFFC because the bank is mirrored.
+    rom.push(0x00)
+    rom.push(0x80)
+    rom.push(0x00)
+    rom.push(0x80)
+    i = 0
+    while i < 8192 {
+        rom.push(0)
+        i += 1
+    }
+    rom
+}
+
+test "dmc loop keeps the sample playing" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    m.write(0x4010, 0x4F)
+    m.write(0x4012, 0)
+    m.write(0x4013, 1)
+    m.write(0x4015, 0x10)
+    let i: u64 = 0
+    while i < 50000 {
+        m.tick()
+        i += 1
+    }
+    assert m.apu.dmc.loop_flag
+    assert m.apu.dmc.bytes_left > 0
+    m.write(0x4015, 0)
+    assert m.apu.dmc.bytes_left == 0
+}
+
+test "power-on CPU registers" {
+    let cpu = Cpu.power_on()
+    assert cpu.a == 0
+    assert cpu.x == 0
+    assert cpu.y == 0
+    assert cpu.sp == 0xFD
+    assert cpu.p == 0x24
+    assert cpu.cycles == 7
+}
+
+test "input file accepts player 2 and spaces" {
+    let spans = parse_input("60-65 START\n70-72 P2: A+B\n")?
+    assert spans.len() == 2
+    assert buttons_at(spans, 60, 1) == 0x08
+    assert buttons_at(spans, 65, 1) == 0x08
+    assert buttons_at(spans, 66, 1) == 0
+    assert buttons_at(spans, 71, 2) == 0x03
+    assert buttons_at(spans, 71, 1) == 0
+}
+
+test "crc text is eight lowercase hex digits" {
+    assert hex32(0) == "00000000"
+    assert hex32(0xBBA3952D) == "bba3952d"
+}
+
+test "wav header is 16-bit mono 48 kHz" {
+    let samples: Vec<i16> = [0, 100, -100]
+    let wav = encode_wav(samples)
+    assert wav.len() == 44 + 6
+    assert wav[22] == 1
+    assert wav[24] == 0x80
+    assert wav[25] == 0xBB
+    assert wav[34] == 16
+}
+
+test "truncated ROM is rejected" {
+    let bad: Vec<u8> = [0x4E, 0x45, 0x53]
+    let loaded = try {
+        Cart.load(bad)?
+        false
+    } catch {
+        CartError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert loaded
+}
+
+test "save state restores RAM and frame" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    let f: u64 = 0
+    while f < 3 {
+        m.run_one_frame()
+        let _ = m.apu.take_samples()
+        f += 1
+    }
+    m.ram[0x10] = 0x5A
+    let saved = m.save_bytes()
+    let frame = m.ppu.frame
+    m.ram[0x10] = 0
+    m.run_one_frame()
+    assert m.try_load_bytes(move saved)
+    assert m.ram[0x10] == 0x5A
+    assert m.ppu.frame == frame
+}
+
+priv fn palette_rom() -> Vec<u8> {
+    let rom = nrom()
+    // CHR tile 1 is solid colour index 3.
+    let base: u64 = 16 + 16384 + 16
+    let i: u64 = 0
+    while i < 16 {
+        rom[base + i] = 0xFF
+        i += 1
+    }
+    rom
+}
+
+priv fn ppu_addr(mut m: Machine, addr: u16) {
+    m.write(0x2006, (addr >> 8).to_u8())
+    m.write(0x2006, (addr & 0xFF).to_u8())
+}
+
+priv fn render_palette_boundary(fine_x: u8) -> Machine fails { CartError } {
+    let m = Machine.power_on(Cart.load(palette_rom())?)
+    m.write(0x2000, 0)
+    m.write(0x2001, 0)
+    ppu_addr(mut m, 0x3F00)
+    m.write(0x2007, 0x0F)
+    ppu_addr(mut m, 0x3F03)
+    m.write(0x2007, 0x16)
+    ppu_addr(mut m, 0x3F07)
+    m.write(0x2007, 0x27)
+    ppu_addr(mut m, 0x2000)
+    let col: u8 = 0
+    while col < 32 {
+        m.write(0x2007, 1)
+        col += 1
+    }
+    // Tiles 0-1 use palette 0. Tiles 2-3 use palette 1.
+    ppu_addr(mut m, 0x23C0)
+    m.write(0x2007, 0x04)
+    m.write(0x2005, fine_x)
+    m.write(0x2005, 0)
+    m.write(0x2006, 0)
+    m.write(0x2006, 0)
+    m.write(0x2001, 0x0A)
+    m.run_one_frame()
+    m.run_one_frame()
+    m
+}
+
+test "background palette changes on the tile boundary" {
+    let m = render_palette_boundary(0)?
+    // Column 1 is palette 0, column 2 is palette 1. The boundary is x = 16.
+    let x: u64 = 8
+    while x < 24 {
+        let want: u8 = if x < 16 { 0x16 } else { 0x27 }
+        assert m.ppu.fb[x] == want
+        x += 1
+    }
+}
+
+test "background palette boundary follows fine x scroll" {
+    let m = render_palette_boundary(3)?
+    // Fine X of 3 moves the tile boundary from x = 16 to x = 13.
+    let x: u64 = 5
+    while x < 21 {
+        let want: u8 = if x < 13 { 0x16 } else { 0x27 }
+        assert m.ppu.fb[x] == want
+        x += 1
+    }
+}
+
+test "text before the first frame is blank" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    let text = text_observation(m, Profile.empty())
+    assert std.text.contains(text, "\"frame\":0")
+    assert m.ppu.tile_fb[0] == -1
+    assert m.ppu.fb[0] == 0x0F
+}
+
+priv fn loaded_session() -> Session fails { CartError } {
+    let s = Session.new()
+    s.machine = Machine.power_on(Cart.load(nrom())?)
+    s.loaded = true
+    s.rom_name = "test"
+    s
+}
+
+priv fn tool_call(mut s: Session, body: str) -> str needs { std.sys.Fs } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":"
+    line.push(body)
+    line.push("}")
+    s.handle(line)
+}
+
+test "read_memory past the end is an error and keeps running" {
+    provide { std.sys.Host } {
+        let s = loaded_session()?
+        let before = s.machine.ppu.frame
+        let reply = tool_call(mut s, "{\"name\":\"read_memory\",\"arguments\":{\"addr\":65535,\"length\":16}}")
+        assert std.text.contains(reply, "\"isError\":true")
+        assert s.machine.ppu.frame == before
+        let status = tool_call(mut s, "{\"name\":\"status\",\"arguments\":{}}")
+        assert std.text.contains(status, "\"isError\":false")
+        assert s.machine.ppu.frame == 0
+    }
+}
+
+test "step rejects an unknown button and leaves the frame" {
+    provide { std.sys.Host } {
+        let s = loaded_session()?
+        let reply = tool_call(mut s, "{\"name\":\"step\",\"arguments\":{\"frames\":4,\"buttons\":\"JUMP\",\"observe\":\"none\"}}")
+        assert std.text.contains(reply, "\"isError\":true")
+        assert s.machine.ppu.frame == 0
+    }
+}
+
+test "step rejects a bad observe before running" {
+    provide { std.sys.Host } {
+        let s = loaded_session()?
+        let reply = tool_call(mut s, "{\"name\":\"step\",\"arguments\":{\"frames\":4,\"observe\":\"nope\"}}")
+        assert std.text.contains(reply, "\"isError\":true")
+        assert s.machine.ppu.frame == 0
+    }
+}
+
+test "play_sequence rejects a later bad step before running" {
+    provide { std.sys.Host } {
+        let s = loaded_session()?
+        let reply = tool_call(mut s, "{\"name\":\"play_sequence\",\"arguments\":{\"steps\":[{\"frames\":3,\"buttons\":\"RIGHT\"},{\"frames\":2,\"buttons\":\"JUMP\"}],\"observe\":\"none\"}}")
+        assert std.text.contains(reply, "\"isError\":true")
+        assert s.machine.ppu.frame == 0
+    }
+}
+
+priv fn mmc1_rom() -> Vec<u8> {
+    let rom = nrom()
+    rom[6] = 0x12
+    rom
+}
+
+test "mmc1 ignores the second write of a consecutive pair" {
+    let cart = Cart.load(mmc1_rom())?
+    assert cart.mapper == 1
+    assert cart.battery
+    assert cart.state is .Mmc1 { shift: 0x10, ctrl: 0x0C, .. }
+    assert cart.prg_ram_enable
+    cart.cpu_write(0x8000, 1, 10)
+    assert cart.state is .Mmc1 { count: 1, .. }
+    cart.cpu_write(0x8000, 1, 11)
+    assert cart.state is .Mmc1 { count: 1, .. }
+    cart.cpu_write(0x8000, 0x80, 12)
+    assert cart.state is .Mmc1 { shift: 0x10, count: 0, .. }
+    cart.cpu_write(0x8000, 1, 20)
+    cart.cpu_write(0x8000, 0, 22)
+    assert cart.state is .Mmc1 { count: 2, .. }
+}
+
+test "nes 2.0 battery ram uses the nvram size" {
+    let rom = mmc1_rom()
+    rom[7] = 0x08
+    rom[10] = 0x90
+    let cart = Cart.load(rom)?
+    assert cart.prg_ram.len() == 32768
+}
+
+test "save state file round trip is deterministic" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    m.run_one_frame()
+    m.ram[0x20] = 0x3C
+    let file = m.save_state_file()
+    let frame = m.ppu.frame
+    let crc = m.frame_crc()
+    m.ram[0x20] = 0
+    m.run_one_frame()
+    assert m.load_state_file(file)?
+    assert m.ram[0x20] == 0x3C
+    assert m.ppu.frame == frame
+    assert m.frame_crc() == crc
+    m.run_one_frame()
+    let after = m.frame_crc()
+    assert m.load_state_file(file)?
+    m.run_one_frame()
+    assert m.frame_crc() == after
+}
+
+test "save state file rejects corrupt truncated and wrong rom data" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    m.ram[0x21] = 0x77
+    let file = m.save_state_file()
+    let before = m.ram[0x21]
+    let truncated = file[..8].to_vec()
+    let bad_trunc = try {
+        m.load_state_file(truncated)?
+        false
+    } catch {
+        StateError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad_trunc
+    assert m.ram[0x21] == before
+    let corrupt = file.clone()
+    corrupt[20] = corrupt[20] ^ 0xFF
+    let bad_crc = try {
+        m.load_state_file(corrupt)?
+        false
+    } catch {
+        StateError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad_crc
+    assert m.ram[0x21] == before
+    let other = Cart.load(mmc1_rom())?
+    let n = Machine.power_on(move other)
+    let wrong = try {
+        n.load_state_file(file)?
+        false
+    } catch {
+        StateError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert wrong
+}
+
+test "rewind after held buttons moves back the requested frames" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    let rewind = Rewind.for_seconds(1)
+    m.set_buttons(1, 0x01)
+    let i: u64 = 0
+    while i < 8 {
+        m.run_one_frame()
+        rewind.note_frame(m)
+        i += 1
+    }
+    m.set_buttons(1, 0)
+    rewind.sync_tip(m)
+    assert m.ppu.frame == 8
+    let moved = rewind.frames_back(mut m, 2)
+    assert moved == 2
+    assert m.ppu.frame == 6
+    assert rewind.step_back(mut m)
+    assert m.ppu.frame == 4
+}
+
+test "rewind wraps and replays the same frames" {
+    let cart = Cart.load(nrom())?
+    let m = Machine.power_on(move cart)
+    let rewind = Rewind.for_seconds(1)
+    let i: u64 = 0
+    while i < 8 {
+        m.run_one_frame()
+        rewind.note_frame(m)
+        i += 1
+    }
+    let mark = m.save_bytes()
+    let frame = m.ppu.frame
+    m.run_one_frame()
+    m.run_one_frame()
+    let later = m.frame_crc()
+    assert rewind.step_back(mut m)
+    assert m.ppu.frame == frame
+    m.run_one_frame()
+    m.run_one_frame()
+    assert m.frame_crc() == later
+    let small = Rewind.for_seconds(1)
+    small.max = 2
+    let slots: Vec<Vec<u8>> = [[], []]
+    small.slots = slots
+    let k: u64 = 0
+    while k < 10 {
+        m.run_one_frame()
+        small.note_frame(m)
+        k += 1
+    }
+    assert small.count == 2
+    let _ = mark
+}
+
+priv fn test_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_json_escaped(mut out, s)
+    out.into_str() ?? ""
+}
+
+test "json escape quotes and controls" {
+    assert test_json_escape("a\"b\\c") == "a\\\"b\\\\c"
+    assert test_json_escape("\n") == "\\n"
+}
+
+test "mcp rejects a non-object and a bad json line" {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let bad = s.handle("[]")
+        assert std.text.contains(bad, "request must be a JSON object")
+        let parse = s.handle("{")
+        assert std.text.contains(parse, "parse error")
+        let quoted = test_json_escape("rom\"name")
+        assert quoted == "rom\\\"name"
+    }
+}
+
+test "read_memory accepts the last byte and rejects a long read" {
+    provide { std.sys.Host } {
+        let s = loaded_session()?
+        let ok = tool_call(mut s, "{\"name\":\"read_memory\",\"arguments\":{\"addr\":65535,\"length\":1}}")
+        assert std.text.contains(ok, "\"isError\":false")
+        let zero = tool_call(mut s, "{\"name\":\"read_memory\",\"arguments\":{\"addr\":0,\"length\":0}}")
+        assert std.text.contains(zero, "\"isError\":true")
+        let wide = tool_call(mut s, "{\"name\":\"read_memory\",\"arguments\":{\"addr\":0,\"length\":257}}")
+        assert std.text.contains(wide, "\"isError\":true")
+    }
+}
+
+test "step rejects a player number that does not fit" {
+    provide { std.sys.Host } {
+        let s = loaded_session()?
+        let reply = tool_call(mut s, "{\"name\":\"step\",\"arguments\":{\"frames\":2,\"player\":257,\"observe\":\"none\"}}")
+        assert std.text.contains(reply, "\"isError\":true")
+        assert s.machine.ppu.frame == 0
+    }
+}
+
+test "rewind walks back repeatedly with apu capture and take_samples" {
+    let m = Machine.power_on(Cart.load(nrom())?)
+    m.apu.capture = true
+    let rewind = Rewind.for_seconds(2)
+    let i: u64 = 0
+    while i < 10 {
+        m.run_one_frame()
+        let drained = m.apu.take_samples()
+        assert drained.len() > 0
+        assert m.apu.samples.len() == 0
+        rewind.note_frame(m)
+        i += 1
+    }
+    assert m.ppu.frame == 10
+    assert rewind.count == 5
+    rewind.sync_tip(m)
+    assert rewind.step_back(mut m)
+    assert m.ppu.frame == 8
+    assert m.apu.capture
+    let _ = m.apu.take_samples()
+    assert rewind.step_back(mut m)
+    assert m.ppu.frame == 6
+    assert m.apu.capture
+    assert rewind.step_back(mut m)
+    assert m.ppu.frame == 4
+    let _ = m.apu.take_samples()
+    assert rewind.step_back(mut m)
+    assert m.ppu.frame == 2
+    assert !rewind.step_back(mut m)
+    assert m.ppu.frame == 2
+}
+
+priv fn fill_chr_tile(mut rom: Vec<u8>, tile: u64, lo: u8, hi: u8) {
+    let base: u64 = 16 + 16384 + tile * 16
+    let i: u64 = 0
+    while i < 8 {
+        rom[base + i] = lo
+        rom[base + 8 + i] = hi
+        i += 1
+    }
+}
+
+priv fn text_obs_rom() -> Vec<u8> {
+    let rom = nrom()
+    // 'A'..'D' (0x41..0x44) solid color 3 for alignment tests.
+    fill_chr_tile(mut rom, 0x41, 0xFF, 0xFF)
+    fill_chr_tile(mut rom, 0x42, 0xFF, 0xFF)
+    fill_chr_tile(mut rom, 0x43, 0xFF, 0xFF)
+    fill_chr_tile(mut rom, 0x44, 0xFF, 0xFF)
+    fill_chr_tile(mut rom, 0x45, 0xFF, 0xFF)
+    // Color-1, color-2, color-0 tiles for blank-tile detection tests.
+    fill_chr_tile(mut rom, 0x51, 0xFF, 0x00) // 'Q' color 1
+    fill_chr_tile(mut rom, 0x52, 0x00, 0xFF) // 'R' color 2
+    fill_chr_tile(mut rom, 0x53, 0x00, 0x00) // 'S' color 0 (empty)
+    rom
+}
+
+priv fn setup_text_obs_scene(fine_x: u8) -> Machine fails { CartError } {
+    let m = Machine.power_on(Cart.load(text_obs_rom())?)
+    m.write(0x2000, 0)
+    m.write(0x2001, 0)
+    ppu_addr(mut m, 0x3F00)
+    m.write(0x2007, 0x0F) // color 0: 0x0F (low 2 bits == 3)
+    m.write(0x2007, 0x10) // color 1: 0x10 (low 2 bits == 0)
+    m.write(0x2007, 0x00) // color 2: 0x00 (low 2 bits == 0)
+    m.write(0x2007, 0x27) // color 3: 0x27
+    ppu_addr(mut m, 0x2000)
+    // Row 0: A B C D E at cols 0..4
+    m.write(0x2007, 0x41)
+    m.write(0x2007, 0x42)
+    m.write(0x2007, 0x43)
+    m.write(0x2007, 0x44)
+    m.write(0x2007, 0x45)
+    // Row 1: Q (color 1 -> 0x10), R (color 2 -> 0x00), S (color 0 -> 0x0F)
+    ppu_addr(mut m, 0x2020)
+    m.write(0x2007, 0x51)
+    m.write(0x2007, 0x52)
+    m.write(0x2007, 0x53)
+    m.write(0x2005, fine_x)
+    m.write(0x2005, 0)
+    m.write(0x2006, 0)
+    m.write(0x2006, 0)
+    m.write(0x2001, 0x0A)
+    m.run_one_frame()
+    m.run_one_frame()
+    m
+}
+
+test "text_observation aligns tile IDs with fine_x=0 and non-zero fine_x" {
+    let m0 = setup_text_obs_scene(0)?
+    assert m0.ppu.tile_fb[0] == 0x41
+    assert m0.ppu.tile_fb[1] == 0x42
+    assert m0.ppu.tile_fb[2] == 0x43
+    assert m0.ppu.tile_fb[3] == 0x44
+    let obs0 = text_observation(m0, Profile.empty())
+    assert std.text.contains(obs0, "\"ABCDE")
+    assert std.text.contains(obs0, "\"tiles\":[[65,66,67,68,69")
+
+    // With fine_x=3, sample phase 4 + 3 = 7 < 8 stays on nt_cur (cols 0..3 -> A..D).
+    let m3 = setup_text_obs_scene(3)?
+    assert m3.ppu.tile_fb[0] == 0x41
+    assert m3.ppu.tile_fb[1] == 0x42
+    assert m3.ppu.tile_fb[2] == 0x43
+    assert m3.ppu.tile_fb[3] == 0x44
+
+    // With fine_x=5, sample phase 4 + 5 = 9 >= 8 advances to nt_next (cols 0..3 -> B..E).
+    let m5 = setup_text_obs_scene(5)?
+    assert m5.ppu.tile_fb[0] == 0x42
+    assert m5.ppu.tile_fb[1] == 0x43
+    assert m5.ppu.tile_fb[2] == 0x44
+    assert m5.ppu.tile_fb[3] == 0x45
+    let obs5 = text_observation(m5, Profile.empty())
+    assert std.text.contains(obs5, "\"BCDE")
+}
+
+test "text_observation detects blank tiles from 2-bit CHR color not palette low bits" {
+    let m = setup_text_obs_scene(0)?
+    // Row 1 tiles: col 0 = 'Q' (pal 0x10, CHR color 1), col 1 = 'R' (pal 0x00, CHR color 2), col 2 = 'S' (pal 0x0F, CHR color 0).
+    let row1_px: u64 = 8 * 256
+    assert m.ppu.fb[row1_px + 4] == 0x10
+    assert m.ppu.fb[row1_px + 12] == 0x00
+    assert m.ppu.fb[row1_px + 20] == 0x0F
+    assert m.ppu.bg_tile_nonempty[32] == 1
+    assert m.ppu.bg_tile_nonempty[33] == 1
+    assert m.ppu.bg_tile_nonempty[34] == 0
+    let obs = text_observation(m, Profile.empty())
+    assert std.text.contains(obs, "\"QR ")
+}
+
+test "apu silent output settles near zero and noise timer clocks at cpu rate" {
+    let m = Machine.power_on(Cart.load(nrom())?)
+    // With triangle sequencer at a zero step, silent APU output is immediately 0.
+    m.apu.triangle.seq = 15
+    m.apu.capture = true
+    m.run_one_frame()
+    let quiet = m.apu.take_samples()
+    assert quiet.len() > 0
+    for s in quiet {
+        assert s >= -1 && s <= 1
+    }
+    // From power-on defaults (TRI[0] = 15), DC-blocking HPF decays to 0 (not stuck at -28000).
+    let m2 = Machine.power_on(Cart.load(nrom())?)
+    m2.apu.capture = true
+    let f: u64 = 0
+    while f < 4 {
+        m2.run_one_frame()
+        let _ = m2.apu.take_samples()
+        f += 1
+    }
+    m2.run_one_frame()
+    let settled = m2.apu.take_samples()
+    assert settled.len() > 0
+    let last = settled[settled.len() - 1]
+    assert last >= -1 && last <= 1
+
+    // Noise timer clocks every CPU cycle (NOISE_PERIOD[0] = 4).
+    let apu = Apu.power_on()
+    assert apu.noise.period == 0
+    assert apu.noise.timer_cur == 0
+    assert apu.noise.shift == 1
+    apu.step()
+    assert apu.noise.timer_cur == 4
+    assert apu.noise.shift == 0x4000
+    apu.step()
+    assert apu.noise.timer_cur == 3
+    apu.step()
+    assert apu.noise.timer_cur == 2
+    apu.step()
+    assert apu.noise.timer_cur == 1
+    apu.step()
+    assert apu.noise.timer_cur == 0
+    assert apu.noise.shift == 0x4000
+    apu.step()
+    assert apu.noise.timer_cur == 4
+    assert apu.noise.shift == 0x2000
+}
+
+priv fn put_v4_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn put_v4_vec(mut out: std.bytes.Bytes, v: [u8]) {
+    out.push_u64_le(v.len())
+    out.push_bytes(v)
+}
+
+priv fn put_v4_i16s(mut out: std.bytes.Bytes, v: [i16]) {
+    out.push_u64_le(v.len())
+    for s in v {
+        out.push_u16_le(s.to_u16())
+    }
+}
+
+priv fn put_v4_pulse(mut out: std.bytes.Bytes, p: Pulse, duty_override: u8) {
+    put_v4_bool(mut out, p.enabled)
+    out.push_byte(duty_override)
+    put_v4_bool(mut out, p.halt)
+    put_v4_bool(mut out, p.constant)
+    out.push_byte(p.volume)
+    out.push_u16_le(p.timer)
+    out.push_u16_le(p.timer_cur)
+    out.push_byte(p.seq)
+    out.push_byte(p.length)
+    put_v4_bool(mut out, p.sweep_enable)
+    out.push_byte(p.sweep_period)
+    put_v4_bool(mut out, p.sweep_negate)
+    out.push_byte(p.sweep_shift)
+    put_v4_bool(mut out, p.sweep_reload)
+    out.push_byte(p.sweep_div)
+    put_v4_bool(mut out, p.envelope_start)
+    out.push_byte(p.envelope_div)
+    out.push_byte(p.envelope_decay)
+    put_v4_bool(mut out, p.ones)
+}
+
+priv fn crafted_v4_nrom_file(m: Machine, ram_len: u64, tile_fb_len: u64, bg_len: u64, spr_count: u8, p1_duty: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(73728)
+    out.push_byte(m.cpu.a)
+    out.push_byte(m.cpu.x)
+    out.push_byte(m.cpu.y)
+    out.push_byte(m.cpu.sp)
+    out.push_byte(m.cpu.p)
+    out.push_u16_le(m.cpu.pc)
+    out.push_u64_le(m.cpu.cycles)
+    put_v4_bool(mut out, m.cpu.nmi_pending)
+    put_v4_bool(mut out, m.cpu.nmi_defer)
+    put_v4_bool(mut out, m.cpu.irq_defer)
+    put_v4_bool(mut out, m.cpu.jammed)
+    let ram = Vec.filled(ram_len, 0u8)
+    put_v4_vec(mut out, ram)
+    out.push_byte(m.open_bus)
+    out.push_byte(m.pad1.buttons)
+    out.push_byte(m.pad1.shift)
+    put_v4_bool(mut out, m.pad1.strobe)
+    out.push_byte(m.pad2.buttons)
+    out.push_byte(m.pad2.shift)
+    put_v4_bool(mut out, m.pad2.strobe)
+    out.push_byte(m.dma_page)
+    put_v4_bool(mut out, m.odd_cpu)
+    put_v4_bool(mut out, m.nmi_after_two_dots)
+    put_v4_bool(mut out, m.irq_after_two_dots)
+    put_v4_vec(mut out, m.ppu.vram)
+    put_v4_vec(mut out, m.ppu.palette)
+    put_v4_vec(mut out, m.ppu.oam)
+    out.push_byte(m.ppu.ctrl)
+    out.push_byte(m.ppu.mask)
+    out.push_byte(m.ppu.status)
+    out.push_byte(m.ppu.oam_addr)
+    out.push_u16_le(m.ppu.v)
+    out.push_u16_le(m.ppu.t)
+    out.push_byte(m.ppu.fine_x)
+    put_v4_bool(mut out, m.ppu.w)
+    out.push_byte(m.ppu.read_buf)
+    out.push_u16_le(m.ppu.scanline)
+    out.push_u16_le(m.ppu.dot)
+    put_v4_bool(mut out, m.ppu.odd)
+    out.push_u64_le(m.ppu.frame)
+    put_v4_bool(mut out, m.ppu.nmi_edge)
+    out.push_byte(m.ppu.open_bus)
+    put_v4_vec(mut out, m.ppu.fb)
+    let tile_fb = Vec.filled(tile_fb_len, -1i16)
+    put_v4_i16s(mut out, tile_fb)
+    out.push_byte(0) // Horizontal
+    out.push_u16_le(m.ppu.bg_shift_lo)
+    out.push_u16_le(m.ppu.bg_shift_hi)
+    out.push_u16_le(m.ppu.at_shift_lo)
+    out.push_u16_le(m.ppu.at_shift_hi)
+    put_v4_bool(mut out, m.ppu.at_latch_lo)
+    put_v4_bool(mut out, m.ppu.at_latch_hi)
+    out.push_byte(m.ppu.nt_byte)
+    out.push_byte(m.ppu.nt_cur)
+    out.push_byte(m.ppu.nt_next)
+    let bg = Vec.filled(bg_len, 0u8)
+    put_v4_vec(mut out, bg)
+    out.push_byte(m.ppu.at_byte)
+    out.push_byte(m.ppu.bg_lo)
+    out.push_byte(m.ppu.bg_hi)
+    put_v4_vec(mut out, m.ppu.sec_oam)
+    out.push_byte(spr_count)
+    for i in 0u64..8 {
+        out.push_byte(m.ppu.spr_lo[i])
+        out.push_byte(m.ppu.spr_hi[i])
+        out.push_byte(m.ppu.spr_attr[i])
+        out.push_byte(m.ppu.spr_x[i])
+    }
+    put_v4_bool(mut out, m.ppu.spr_zero_here)
+    put_v4_bool(mut out, m.ppu.suppress_vbl)
+    out.push_u16_le(m.ppu.bus_addr)
+    put_v4_bool(mut out, m.ppu.vbl_nmi)
+    put_v4_bool(mut out, m.ppu.skip_render)
+    out.push_byte(m.ppu.a12_div)
+    put_v4_vec(mut out, m.ppu.scanline_emph)
+    put_v4_vec(mut out, m.cart.prg_ram)
+    put_v4_bool(mut out, m.cart.prg_ram_enable)
+    put_v4_bool(mut out, m.cart.prg_ram_write)
+    put_v4_bool(mut out, m.cart.prg_ram_dirty)
+    out.push_u32_le(m.cart.rom_crc)
+    out.push_byte(0) // Nrom tag
+    put_v4_pulse(mut out, m.apu.pulse1, p1_duty)
+    put_v4_pulse(mut out, m.apu.pulse2, m.apu.pulse2.duty)
+    put_v4_bool(mut out, m.apu.triangle.enabled)
+    put_v4_bool(mut out, m.apu.triangle.control)
+    out.push_byte(m.apu.triangle.linear_reload_value)
+    out.push_byte(m.apu.triangle.linear)
+    put_v4_bool(mut out, m.apu.triangle.linear_reload)
+    out.push_u16_le(m.apu.triangle.timer)
+    out.push_u16_le(m.apu.triangle.timer_cur)
+    out.push_byte(m.apu.triangle.seq)
+    out.push_byte(m.apu.triangle.length)
+    put_v4_bool(mut out, m.apu.noise.enabled)
+    put_v4_bool(mut out, m.apu.noise.halt)
+    put_v4_bool(mut out, m.apu.noise.constant)
+    out.push_byte(m.apu.noise.volume)
+    put_v4_bool(mut out, m.apu.noise.mode)
+    out.push_byte(m.apu.noise.period)
+    out.push_u16_le(m.apu.noise.timer_cur)
+    out.push_u16_le(m.apu.noise.shift)
+    out.push_byte(m.apu.noise.length)
+    put_v4_bool(mut out, m.apu.noise.envelope_start)
+    out.push_byte(m.apu.noise.envelope_div)
+    out.push_byte(m.apu.noise.envelope_decay)
+    put_v4_bool(mut out, m.apu.dmc.enabled)
+    put_v4_bool(mut out, m.apu.dmc.irq_enable)
+    put_v4_bool(mut out, m.apu.dmc.loop_flag)
+    out.push_byte(m.apu.dmc.rate)
+    out.push_u16_le(m.apu.dmc.timer_cur)
+    out.push_byte(m.apu.dmc.output)
+    out.push_u16_le(m.apu.dmc.sample_addr)
+    out.push_u16_le(m.apu.dmc.sample_len)
+    out.push_u16_le(m.apu.dmc.addr)
+    out.push_u16_le(m.apu.dmc.bytes_left)
+    out.push_byte(m.apu.dmc.shift)
+    out.push_byte(m.apu.dmc.bits)
+    out.push_byte(m.apu.dmc.buffer)
+    put_v4_bool(mut out, m.apu.dmc.buffer_full)
+    put_v4_bool(mut out, m.apu.dmc.silence)
+    put_v4_bool(mut out, m.apu.dmc.irq)
+    put_v4_bool(mut out, m.apu.dmc.dma_pending)
+    out.push_byte(m.apu.frame_mode)
+    put_v4_bool(mut out, m.apu.frame_irq_inhibit)
+    put_v4_bool(mut out, m.apu.frame_irq)
+    out.push_u16_le(m.apu.frame_cycle)
+    out.push_byte(m.apu.frame_reset_delay)
+    out.push_byte(m.apu.frame_pending_mode)
+    put_v4_bool(mut out, m.apu.put_cycle)
+    put_v4_bool(mut out, m.apu.capture)
+    out.push_u64_le(m.apu.cycle)
+    out.push_u32_le(m.apu.sample_acc)
+    out.push_u64_le(std.f64.to_bits(m.apu.hpf_prev_in))
+    out.push_u64_le(std.f64.to_bits(m.apu.hpf_prev_out))
+    encode_state_file(m.cart.rom_crc, out.into_vec())
+}
+
+test "v4 save state rejects bad lengths and out-of-range indices without mutating" {
+    let m = Machine.power_on(Cart.load(nrom())?)
+    m.ram[0x12] = 0xDE
+    m.ppu.spr_count = 2
+    m.apu.pulse1.duty = 1
+    // Valid baseline succeeds.
+    let ok = crafted_v4_nrom_file(m, 2048, 960, 960, 2, 1)
+    assert m.load_state_file(ok)?
+    m.ram[0x12] = 0xDE
+    m.ppu.spr_count = 2
+    m.apu.pulse1.duty = 1
+    // Crafted payloads with valid CRC-32 but invalid lengths/indices must return false and preserve machine.
+    let bad_ram = crafted_v4_nrom_file(m, 2047, 960, 960, 2, 1)
+    assert !(m.load_state_file(bad_ram)?)
+    assert m.ram[0x12] == 0xDE
+    let bad_tile_fb = crafted_v4_nrom_file(m, 2048, 959, 960, 2, 1)
+    assert !(m.load_state_file(bad_tile_fb)?)
+    assert m.ram[0x12] == 0xDE
+    let bad_bg = crafted_v4_nrom_file(m, 2048, 960, 959, 2, 1)
+    assert !(m.load_state_file(bad_bg)?)
+    assert m.ram[0x12] == 0xDE
+    let bad_spr = crafted_v4_nrom_file(m, 2048, 960, 960, 9, 1)
+    assert !(m.load_state_file(bad_spr)?)
+    assert m.ppu.spr_count == 2
+    let bad_duty = crafted_v4_nrom_file(m, 2048, 960, 960, 2, 4)
+    assert !(m.load_state_file(bad_duty)?)
+    assert m.apu.pulse1.duty == 1
+}
+
+test "save state rejects out of range apu ppu fields and huge profile lengths" {
+    let src = Machine.power_on(Cart.load(nrom())?)
+    let dst = Machine.power_on(Cart.load(nrom())?)
+    src.apu.pulse1.volume = 200
+    assert !(dst.load_state_file(src.save_state_file())?)
+    assert dst.ppu.frame == 0
+    let src2 = Machine.power_on(Cart.load(nrom())?)
+    src2.apu.pulse1.envelope_decay = 200
+    assert !(dst.load_state_file(src2.save_state_file())?)
+    let src3 = Machine.power_on(Cart.load(nrom())?)
+    src3.apu.noise.volume = 200
+    assert !(dst.load_state_file(src3.save_state_file())?)
+    let src4 = Machine.power_on(Cart.load(nrom())?)
+    src4.apu.dmc.output = 255
+    assert !(dst.load_state_file(src4.save_state_file())?)
+    let src5 = Machine.power_on(Cart.load(nrom())?)
+    src5.ppu.scanline = 300
+    assert !(dst.load_state_file(src5.save_state_file())?)
+    let src6 = Machine.power_on(Cart.load(nrom())?)
+    src6.ppu.fine_x = 255
+    assert !(dst.load_state_file(src6.save_state_file())?)
+    let src7 = Machine.power_on(Cart.load(nrom())?)
+    src7.ppu.tile_fb[0] = 9999
+    assert !(dst.load_state_file(src7.save_state_file())?)
+    let src8 = Machine.power_on(Cart.load(nrom())?)
+    src8.cart.mirror = .Four
+    let zero_byte: u8 = 0
+    src8.ppu.vram = Vec.filled(2048, zero_byte)
+    assert !(dst.load_state_file(src8.save_state_file())?)
+    assert dst.ppu.frame == 0
+    let bad_profile = try {
+        load_profile("{\"memory\":{\"x\":{\"addr\":0,\"length\":100000,\"format\":\"digits\"}}}")?
+        false
+    } catch {
+        std.json.Bad { .. } => false,
+        std.Malformed { at } => {
+            let _ = at
+            true
+        },
+    }
+    assert bad_profile
+}
+
+test "v4 save state skips chr-rom and apu samples" {
+    let m_rom = Machine.power_on(Cart.load(nrom())?)
+    let base_len = m_rom.save_bytes().len()
+    let k: u64 = 0
+    while k < 256 {
+        m_rom.apu.samples.push(123)
+        k += 1
+    }
+    assert m_rom.save_bytes().len() == base_len
+
+    let chr_ram_rom = nrom()
+    chr_ram_rom[5] = 0
+    chr_ram_rom.truncate(16 + 16384)
+    let m_ram = Machine.power_on(Cart.load(chr_ram_rom)?)
+    assert m_ram.cart.chr_ram
+    assert m_ram.save_bytes().len() == base_len + 8 + 8192
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_frame_zero_alloc(mut m: Machine) {
+    m.run_one_frame()
+}
+
+test "run_one_frame allocates zero heap blocks after warmup" {
+    let m = Machine.power_on(Cart.load(nrom())?)
+    m.apu.capture = false
+    m.run_one_frame()
+    run_one_frame_zero_alloc(mut m)
+    assert m.ppu.frame == 2
+}
+
+test "game genie 6 and 8 letter decode and prg patching" {
+    // Classic SMB1 6-letter code SXIOPO: $91D9 -> $AD (no compare).
+    let c6 = decode_game_genie("SXIOPO")?
+    assert c6.addr == 0x91D9
+    assert c6.value == 0xAD
+    assert c6.compare is .None
+    // Lowercase and hyphens accepted.
+    let c6h = decode_game_genie("sxi-opo")?
+    assert c6h == c6
+    // Invalid codes fail cleanly.
+    let bad_len = try {
+        let _ = decode_game_genie("ABCD")?
+        false
+    } catch {
+        CheatError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad_len
+    let bad_ch = try {
+        let _ = decode_game_genie("BBBBBB")?
+        false
+    } catch {
+        CheatError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad_ch
+    // Patching with and without compare byte.
+    let rom = nrom()
+    rom[16] = 0x11
+    rom[17] = 0x22
+    let cart = Cart.load(rom)?
+    cart.cheats.push(Cheat { addr: 0x8000, value: 0xAA, compare: .None })
+    cart.cheats.push(Cheat { addr: 0x8001, value: 0xBB, compare: .Some(0x99) })
+    assert cart.cpu_read(0x8000) == .Some(0xAA)
+    assert cart.cpu_read(0x8001) == .Some(0x22)
+    cart.cheats.push(Cheat { addr: 0x8001, value: 0xCC, compare: .Some(0x22) })
+    assert cart.cpu_read(0x8001) == .Some(0xCC)
+}
+
+test "custom palette binary and text parsing and errors" {
+    let raw: Vec<u8> = Vec.filled(192, 0x42u8)
+    let p_bin = parse_palette(raw)?
+    assert p_bin.len() == 192
+    assert p_bin[0] == 0x42
+    assert p_bin[191] == 0x42
+    let txt = ""
+    for _ in 0u64..64 {
+        txt.push("#102030 // color\n")
+    }
+    let p_txt = parse_palette(std.bytes.of_str(txt))?
+    assert p_txt.len() == 192
+    assert p_txt[0] == 0x10
+    assert p_txt[1] == 0x20
+    assert p_txt[2] == 0x30
+    let bad = try {
+        let _ = parse_palette(std.bytes.of_str("123456\n"))?
+        false
+    } catch {
+        PaletteError { message } => {
+            let _ = message
+            true
+        },
+    }
+    assert bad
+}
+
+test "ppu colour emphasis attenuates rgb without changing frame crc" {
+    let fb: Vec<u8> = Vec.filled(61440, 0x30u8) // bright white/grey
+    let pal = default_palette()
+    let emph0: Vec<u8> = Vec.filled(240, 0u8)
+    let emph1: Vec<u8> = Vec.filled(240, 1u8) // emphasize red -> dim G & B
+    let emph7: Vec<u8> = Vec.filled(240, 7u8) // emphasize all -> dim R, G, B
+    let rgb0 = frame_rgb_with(fb, emph0, pal)
+    let rgb1 = frame_rgb_with(fb, emph1, pal)
+    let rgb7 = frame_rgb_with(fb, emph7, pal)
+    assert rgb1[0] == rgb0[0]
+    assert rgb1[1] < rgb0[1]
+    assert rgb1[2] < rgb0[2]
+    assert rgb7[0] < rgb0[0]
+    assert rgb7[1] < rgb0[1]
+    assert rgb7[2] < rgb0[2]
+    // Verify frame_crc is pure 6-bit fb invariant to emphasis bits.
+    let m1 = Machine.power_on(Cart.load(nrom())?)
+    let m2 = Machine.power_on(Cart.load(nrom())?)
+    m2.write(0x2001, 0xE0)
+    m1.run_one_frame()
+    m2.run_one_frame()
+    assert m1.frame_crc() == m2.frame_crc()
+    assert m2.ppu.scanline_emph[1] == 7
+}

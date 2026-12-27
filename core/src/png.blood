@@ -1,0 +1,35 @@
+namespace nes
+
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    let body = std.bytes.Bytes.with_capacity(4 + data.len())
+    body.push_str(kind)
+    body.push_bytes(data)
+    let crc = std.hash.crc32(body)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body)
+    out.push_u32_be(crc)
+}
+
+pub fn encode_png(rgb: [u8]) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(240 * (1 + 256 * 3))
+    for y in 0u64..240 {
+        raw.push_byte(0)
+        let row = y * 256 * 3
+        raw.push_bytes(rgb[row..row + 256 * 3])
+    }
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(256)
+    ihdr.push_u32_be(240)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let idat = std.compress.deflate.deflate_zlib(raw)
+    let out = std.bytes.Bytes.with_capacity(8 + 25 + 12 + idat.len() + 12)
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    push_chunk(mut out, "IHDR", ihdr)
+    push_chunk(mut out, "IDAT", idat)
+    push_chunk(mut out, "IEND", [])
+    out.into_vec()
+}

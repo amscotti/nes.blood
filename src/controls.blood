@@ -1,0 +1,119 @@
+namespace nes
+
+pub struct ControlBinds {
+    pub p1: [str; 8]
+    pub p2: [str; 8]
+    pub gp1: [str; 8]
+    pub gp2: [str; 8]
+    pub warnings: Vec<str>
+}
+
+pub fn default_binds() -> ControlBinds {
+    ControlBinds {
+        p1: ["X", "Z", "Right Shift", "Return", "Up", "Down", "Left", "Right"],
+        p2: ["H", "G", "U", "O", "I", "K", "J", "L"],
+        gp1: ["SOUTH", "EAST", "BACK", "START", "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT"],
+        gp2: ["SOUTH", "EAST", "BACK", "START", "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT"],
+        warnings: [],
+    }
+}
+
+priv fn button_key(i: u64) -> str {
+    match i {
+        0 => "a",
+        1 => "b",
+        2 => "select",
+        3 => "start",
+        4 => "up",
+        5 => "down",
+        6 => "left",
+        _ => "right",
+    }
+}
+
+priv fn read_player(doc: view std.json.Value, key: str, mut binds: [str; 8], mut warnings: Vec<str>) {
+    let node = doc.get_view(key) ?? return
+    if !node.is_object() {
+        warnings.push("controls $key must be an object")
+        return
+    }
+    for i in 0u64..8 {
+        let name = button_key(i)
+        if node.get_view(name) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if s.is_empty() {
+                    warnings.push("controls key name is empty for $key.$name")
+                } else {
+                    binds[i] = s
+                }
+            } else {
+                warnings.push("controls key for $key.$name must be a string")
+            }
+        }
+    }
+}
+
+pub fn parse_controls(text: str) -> ControlBinds {
+    let binds = default_binds()
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            binds.warnings.push("controls JSON is invalid")
+            return binds
+        },
+    }
+    if !parsed.is_object() {
+        binds.warnings.push("controls JSON must be an object")
+        return binds
+    }
+    read_player(parsed, "player1", mut binds.p1, mut binds.warnings)
+    read_player(parsed, "player2", mut binds.p2, mut binds.warnings)
+    read_player(parsed, "gamepad1", mut binds.gp1, mut binds.warnings)
+    read_player(parsed, "gamepad2", mut binds.gp2, mut binds.warnings)
+    binds
+}
+
+pub fn controls_path(override_path: str) -> str needs { std.sys.Env } {
+    if !override_path.is_empty() {
+        return override_path.clone()
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return "$xdg/nes.blood/controls.json"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "$home/.config/nes.blood/controls.json"
+    }
+    ""
+}
+
+pub fn load_controls(override_path: str) -> ControlBinds needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let path = controls_path(override_path)
+    let binds = default_binds()
+    if path.is_empty() {
+        return binds
+    }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        if !override_path.is_empty() {
+            std.sys.Stdio.eprintln("controls file is missing; using defaults")
+        }
+        return binds
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            let _ = failed
+            let _ = kind
+            std.sys.Stdio.eprintln("could not read controls file; using defaults")
+            return binds
+        },
+    }
+    let text = std.bytes.Bytes.from_vec(bytes).into_str_lossy()
+    let loaded = parse_controls(text)
+    for w in loaded.warnings {
+        std.sys.Stdio.eprintln(w)
+    }
+    loaded
+}

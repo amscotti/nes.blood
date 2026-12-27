@@ -1,0 +1,21 @@
+namespace nes
+
+extern service Sdl {
+    fn open(scale: i32, mute: i32) -> i32 = "nes_sdl_open"
+    fn close() = "nes_sdl_close"
+    fn poll(@ptr mut buttons: [u8], @ptr mut hotkeys: [u8]) -> i32 = "nes_sdl_poll"
+    fn present(@ptr rgb: [u8]) = "nes_sdl_present"
+    fn queue_audio(@ptr samples: [i16], count: i32) = "nes_sdl_queue_audio"
+    fn delay_ms(ms: i32) = "nes_sdl_delay_ms"
+    fn ticks_ns() -> u64 = "nes_sdl_ticks_ns"
+    fn set_title(@ptr title: [u8]) = "nes_sdl_set_title"
+    fn clear_audio() = "nes_sdl_clear_audio"
+    fn take_path(@ptr mut path: [u8]) -> i32 = "nes_sdl_take_path"
+    fn bind_key(player: i32, button: i32, @ptr name: [u8]) -> i32 = "nes_sdl_bind_key"
+    fn bind_gamepad(player: i32, button: i32, @ptr name: [u8]) -> i32 = "nes_sdl_bind_gamepad"
+    fn reset_binds() = "nes_sdl_reset_binds"
+    fn aspect_43() -> i32 = "nes_sdl_aspect_43"
+    fn set_aspect(on: i32) = "nes_sdl_set_aspect"
+    fn set_fullscreen(on: i32) = "nes_sdl_set_fullscreen"
+    fn fullscreen() -> i32 = "nes_sdl_fullscreen"
+}

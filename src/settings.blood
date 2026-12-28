@@ -1,58 +1,7 @@
 namespace nes
 
-pub struct Settings {
-    pub scale: i64
-    pub volume: i64
-    pub mute: i64
-    pub rewind_seconds: i64
-    pub aspect: i64
-    pub fullscreen: i64
-    pub last_rom: str
-}
-
-pub fn Settings.default() -> Settings {
-    Settings {
-        scale: -1,
-        volume: -1,
-        mute: -1,
-        rewind_seconds: -1,
-        aspect: -1,
-        fullscreen: -1,
-        last_rom: "",
-    }
-}
-
-priv fn settings_num(doc: view std.json.Value, key: str) -> i64 {
-    if doc.get_view(key) is .Some(v) {
-        v.as_i64() ?? -1
-    } else {
-        -1
-    }
-}
-
-pub fn parse_settings(text: str) -> Settings {
-    let s = Settings.default()
-    let parsed = try {
-        std.json.Value.parse(text)?
-    } catch {
-        std.json.Bad { .. } => return s,
-    }
-    if !parsed.is_object() {
-        return s
-    }
-    s.scale = settings_num(parsed, "scale")
-    s.volume = settings_num(parsed, "volume")
-    s.mute = settings_num(parsed, "mute")
-    s.rewind_seconds = settings_num(parsed, "rewind_seconds")
-    s.aspect = settings_num(parsed, "aspect")
-    s.fullscreen = settings_num(parsed, "fullscreen")
-    if parsed.get_view("last_rom") is .Some(v) {
-        if v.as_str() is .Some(text_value) {
-            s.last_rom = text_value
-        }
-    }
-    s
-}
+// File IO for the shared Settings value (core/src/settings.blood holds
+// the pure parse/format logic both frontends use).
 
 pub fn settings_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
@@ -92,22 +41,6 @@ pub fn save_settings(s: Settings) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     if path.is_empty() {
         return
     }
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"scale\":")
-    out.push_i64(s.scale)
-    out.push_str(",\"volume\":")
-    out.push_i64(s.volume)
-    out.push_str(",\"mute\":")
-    out.push_i64(s.mute)
-    out.push_str(",\"rewind_seconds\":")
-    out.push_i64(s.rewind_seconds)
-    out.push_str(",\"aspect\":")
-    out.push_i64(s.aspect)
-    out.push_str(",\"fullscreen\":")
-    out.push_i64(s.fullscreen)
-    out.push_str(",\"last_rom\":\"")
-    push_json_escaped(mut out, s.last_rom)
-    out.push_str("\"}\n")
     let parent = std.path.parent(path) ?? ""
     if !parent.is_empty() {
         try {
@@ -122,7 +55,7 @@ pub fn save_settings(s: Settings) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         }
     }
     try {
-        write_file_atomic(path, out.into_vec())?
+        write_file_atomic(path, std.bytes.of_str(format_settings(s)))?
     } catch {
         std.sys.IoError { path: failed, kind } => {
             let _ = failed

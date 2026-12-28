@@ -533,6 +533,12 @@ test "settings parses json and falls back to defaults" {
     assert bad.last_rom == ""
     let empty = parse_settings("{}")
     assert empty.volume == -1
+    let with_recents = parse_settings("{\"recents\":[\"/tmp/a.nes\",\"/tmp/b.nes\",\"\"]}")
+    assert with_recents.recents.len() == 2
+    assert with_recents.recents[1] == "/tmp/b.nes"
+    let round_trip = parse_settings(format_settings(with_recents))
+    assert round_trip.recents.len() == 2
+    assert round_trip.recents[0] == "/tmp/a.nes"
 }
 
 test "rewind single live tip fails without mutating" {

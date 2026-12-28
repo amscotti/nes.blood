@@ -1,21 +1,35 @@
 namespace gui
 
-// Spike: can pkg/ui host a playable nes.blood frontend?
-// - Real window/controls (field, buttons, toggle) via ui.View leaves.
-// - Live NES frame via an external texture slot (Window.upload_external).
-// - Emulator ticked from the window loop; keyboard holds simulated with
-//   press + timed release messages.
-// Out of scope for the spike: audio, gamepads, .zip ROMs, file dialogs.
+// pkg/ui hybrid frontend spike, built out on spike/pkg-ui:
+// - Launcher window with Library / Settings / Controls / Help tabs.
+// - Live NES preview in the Library tab (external texture slot), silent.
+// - Settings shared with the SDL frontend via settings.json; controls
+//   shared via controls.json; save slots and Game Genie cheats managed
+//   here and applied to the preview machine.
 
 pub enum Msg {
     Load
+    Browse
     PauseToggle
     Reset
     StepOnce
     Tick
     Quit
+    Tab(u8)
     SetRom(str)
     SetMuted(bool)
+    SetScale(i64)
+    VolStep(i64)
+    SetAspect(bool)
+    SetFullscreen(bool)
+    SetRewind(i64)
+    SlotSave(u8)
+    SlotLoad(u8)
+    LoadRecent(u8)
+    SetCheatText(str)
+    CheatAdd
+    CheatClear
+    SetBind(u8, u8, str)
     Press(u8)
     Release(u8)
 }
@@ -24,27 +38,80 @@ pub struct State {
     pub machine: nes.Machine
     pub loaded: bool
     pub want_load: bool
+    pub want_browse: bool
+    pub want_save_slot: Option<u8>
+    pub want_load_slot: Option<u8>
+    pub settings_dirty: bool
+    pub controls_dirty: bool
     pub rom_path: str
     pub status: str
     pub paused: bool
     pub held: u8
-    pub muted: bool
+    pub tab: u8
+    pub settings: nes.Settings
+    pub binds1: [str; 8]
+    pub binds2: [str; 8]
+    pub slot_exists: [bool; 9]
+    pub cheat_text: str
     pub slot: Option<ui.ExternalSlot>
     pub live: ui.ImageId
 }
 
 priv fn fresh_state() -> State {
+    let binds = GuiBinds.defaults()
     State {
         machine: nes.Machine.power_on(nes.Cart.empty()),
         loaded: false,
         want_load: false,
+        want_browse: false,
+        want_save_slot: .None,
+        want_load_slot: .None,
+        settings_dirty: false,
+        controls_dirty: false,
         rom_path: "",
         status: "No ROM loaded",
         paused: false,
         held: 0,
-        muted: false,
+        tab: 0,
+        settings: nes.Settings.default(),
+        binds1: binds.p1,
+        binds2: binds.p2,
+        slot_exists: [false, false, false, false, false, false, false, false, false],
+        cheat_text: "",
         slot: .None,
         live: ui.ImageId.none(),
+    }
+}
+
+priv fn resolved_volume(s: State) -> i64 {
+    if s.settings.volume >= 0 && s.settings.volume <= 100 {
+        s.settings.volume
+    } else {
+        100
+    }
+}
+
+priv fn bind_label(i: u64) -> str {
+    match i {
+        0 => "A",
+        1 => "B",
+        2 => "Select",
+        3 => "Start",
+        4 => "Up",
+        5 => "Down",
+        6 => "Left",
+        _ => "Right",
+    }
+}
+
+priv fn rewind_choice(i: u64) -> i64 {
+    match i {
+        0 => 0,
+        1 => 5,
+        2 => 10,
+        3 => 20,
+        4 => 30,
+        _ => 60,
     }
 }
 
@@ -63,37 +130,152 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods {}, Msg.Press(0x02))
         v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Press(0x08))
         v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Press(0x01))
-        v.text("title", "nes.blood — pkg/ui spike", ui.StyleId.none())
-        v.row("main", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
-            v.col("screen", ui.Box { gap: 8.0 }) { mut v =>
-                if s.loaded {
-                    v.image("view", ui.Size { w: 512.0, h: 480.0 }, s.live)
-                } else {
-                    v.col("empty", ui.Box { w: .Fixed { pt: 512.0 }, h: .Fixed { pt: 480.0 }, gap: 8.0 }) { mut v =>
-                        v.text("empty_title", "No ROM loaded", ui.StyleId.none())
-                        v.text("empty_hint", "Enter a .nes path on the right, then choose Load.", ui.StyleId.none())
-                    }
+        v.text("title", "nes.blood", ui.StyleId.none())
+        v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("tab_library", if s.tab == 0 { "Library •" } else { "Library" }, Msg.Tab(0))
+            v.button("tab_settings", if s.tab == 1 { "Settings •" } else { "Settings" }, Msg.Tab(1))
+            v.button("tab_controls", if s.tab == 2 { "Controls •" } else { "Controls" }, Msg.Tab(2))
+            v.button("tab_help", if s.tab == 3 { "Help •" } else { "Help" }, Msg.Tab(3))
+        }
+        if s.tab == 0 {
+            draw_library(mut v, s)
+        } else if s.tab == 1 {
+            draw_settings(mut v, s)
+        } else if s.tab == 2 {
+            draw_controls(mut v, s)
+        } else {
+            draw_help(mut v, s)
+        }
+    }
+}
+
+priv fn draw_library(mut v: ui.View<Msg>, s: State) {
+    v.row("main", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
+        v.col("screen", ui.Box { gap: 8.0 }) { mut v =>
+            if s.loaded {
+                v.image("view", ui.Size { w: 512.0, h: 480.0 }, s.live)
+            } else {
+                v.col("empty", ui.Box { w: .Fixed { pt: 512.0 }, h: .Fixed { pt: 480.0 }, gap: 8.0 }) { mut v =>
+                    v.text("empty_title", "No ROM loaded", ui.StyleId.none())
+                    v.text("empty_hint", "Choose a .nes file on the right, then Load.", ui.StyleId.none())
                 }
-                v.text("frame", "Frame ${s.machine.ppu.frame}", ui.StyleId.none())
             }
-            v.col("inspector", ui.Box { w: .Fixed { pt: 280.0 }, gap: 10.0 }) { mut v =>
-                v.field("rom", "ROM path (.nes)", s.rom_path, ui.FieldSpec {}, { move t => Msg.SetRom(t) })
-                v.row("transport", ui.Box { gap: 8.0 }) { mut v =>
-                    v.button("load", "Load", Msg.Load)
-                    v.button("pause", if s.paused { "Resume" } else { "Pause" }, Msg.PauseToggle)
-                    v.button("reset", "Reset", Msg.Reset)
+            v.text("frame", "Frame ${s.machine.ppu.frame}", ui.StyleId.none())
+        }
+        v.scroll("inspector", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 10.0 }) { mut v =>
+            v.field("rom", "ROM path (.nes)", s.rom_path, ui.FieldSpec {}, { move t => Msg.SetRom(t) })
+            v.row("transport", ui.Box { gap: 8.0 }) { mut v =>
+                v.button("browse", "Browse...", Msg.Browse)
+                v.button("load", "Load", Msg.Load)
+                v.button("pause", if s.paused { "Resume" } else { "Pause" }, Msg.PauseToggle)
+                v.button("reset", "Reset", Msg.Reset)
+            }
+            v.text("status", s.status, ui.StyleId.none())
+            v.text("recent_label", "Recent", ui.StyleId.none())
+            if s.settings.recents.is_empty() {
+                v.text("recent_empty", "No recent ROMs yet.", ui.StyleId.none())
+            }
+            let ri: u64 = 0
+            while ri < s.settings.recents.len() {
+                v.row("recent_${ri}", ui.Box { gap: 8.0 }) { mut v =>
+                    v.text("recent_path_${ri}", s.settings.recents[ri], ui.StyleId.none())
+                    v.button("recent_load_${ri}", "Load", Msg.LoadRecent(ri.to_u8()))
                 }
-                v.toggle_on("mute", "Mute (no audio in spike)", s.muted, { b => Msg.SetMuted(b) })
-                v.text("status", s.status, ui.StyleId.none())
-                v.text("help", "Arrows / X / Z / Enter / Space send NES buttons. P pause, R reset, Esc quit.", ui.StyleId.none())
+                ri += 1
+            }
+            v.text("slots_label", "Save slots", ui.StyleId.none())
+            let n: u64 = 1
+            while n <= 9 {
+                let occupied = s.slot_exists[n - 1]
+                v.row("slot_row_${n}", ui.Box { gap: 8.0 }) { mut v =>
+                    v.text("slot_state_${n}", if occupied { "Slot ${n} — saved" } else { "Slot ${n} — empty" }, ui.StyleId.none())
+                    v.button("slot_save_${n}", "Save", Msg.SlotSave(n.to_u8()))
+                    v.button("slot_load_${n}", "Load", Msg.SlotLoad(n.to_u8()))
+                }
+                n += 1
+            }
+            v.field("cheat", "Game Genie code", s.cheat_text, ui.FieldSpec {}, { move t => Msg.SetCheatText(t) })
+            v.row("cheat_row", ui.Box { gap: 8.0 }) { mut v =>
+                v.button("cheat_add", "Add cheat", Msg.CheatAdd)
+                v.button("cheat_clear", "Clear cheats", Msg.CheatClear)
+            }
+            v.text("cheat_count", "Active cheats: ${s.machine.cart.cheats.len()}", ui.StyleId.none())
+            v.text("help_hint", "Arrows / X / Z / Enter / Space send NES buttons.", ui.StyleId.none())
+        }
+    }
+}
+
+priv fn draw_settings(mut v: ui.View<Msg>, s: State) {
+    v.scroll("settings", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.text("set_display", "Display", ui.StyleId.none())
+        v.row("scale_row", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("scale_label", "Scale", ui.StyleId.none())
+            let i: u64 = 1
+            while i <= 6 {
+                v.button("scale_${i}", if s.settings.scale == i.to_i64() { "${i} •" } else { "${i}" }, Msg.SetScale(i.to_i64()))
+                i += 1
             }
         }
+        v.toggle_on("aspect", "4:3 aspect", s.settings.aspect == 1, { b => Msg.SetAspect(b) })
+        v.toggle_on("fullscreen", "Fullscreen on launch", s.settings.fullscreen == 1, { b => Msg.SetFullscreen(b) })
+        v.text("set_audio", "Audio", ui.StyleId.none())
+        v.row("vol_row", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("vol_down", "Vol -", Msg.VolStep(-10))
+            v.text("vol_value", "${resolved_volume(s)}%", ui.StyleId.none())
+            v.button("vol_up", "Vol +", Msg.VolStep(10))
+        }
+        v.toggle_on("mute", "Mute", s.settings.mute == 1, { b => Msg.SetMuted(b) })
+        v.text("set_rewind", "Rewind history", ui.StyleId.none())
+        v.row("rewind_row", ui.Box { gap: 8.0 }) { mut v =>
+            let i: u64 = 0
+            while i < 6 {
+                let secs = rewind_choice(i)
+                v.button("rewind_${i}", if s.settings.rewind_seconds == secs { "${secs}s •" } else { "${secs}s" }, Msg.SetRewind(secs))
+                i += 1
+            }
+        }
+        v.text("set_note", "Saved automatically to settings.json; the SDL player and this preview share these values.", ui.StyleId.none())
+    }
+}
+
+priv fn draw_controls(mut v: ui.View<Msg>, s: State) {
+    v.scroll("controls", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.text("ctl_note", "SDL key names (arrows, letters, F-keys...). Saved to controls.json; applies to the SDL player.", ui.StyleId.none())
+        v.text("ctl_p1", "Player 1", ui.StyleId.none())
+        let i: u64 = 0
+        while i < 8 {
+            v.row("p1_row_${i}", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("p1_label_${i}", bind_label(i), ui.StyleId.none())
+                v.field("p1_${i}", "", s.binds1[i], ui.FieldSpec { w: .Fixed { pt: 150.0 } }, { move t => Msg.SetBind(1, i.to_u8(), t) })
+            }
+            i += 1
+        }
+        v.text("ctl_p2", "Player 2", ui.StyleId.none())
+        let j: u64 = 0
+        while j < 8 {
+            v.row("p2_row_${j}", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("p2_label_${j}", bind_label(j), ui.StyleId.none())
+                v.field("p2_${j}", "", s.binds2[j], ui.FieldSpec { w: .Fixed { pt: 150.0 } }, { move t => Msg.SetBind(2, j.to_u8(), t) })
+            }
+            j += 1
+        }
+    }
+}
+
+priv fn draw_help(mut v: ui.View<Msg>, s: State) {
+    v.col("help", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("help_title", "Help", ui.StyleId.none())
+        v.text("help_1", "Library: load a .nes ROM (Browse, path field, or recents), then play the silent preview with the keyboard.", ui.StyleId.none())
+        v.text("help_2", "Keys: arrows = D-pad, X = A, Z = B, Enter = Start, Space = A. P pauses, R resets, Esc quits. Buttons hold for 120ms per press in this preview.", ui.StyleId.none())
+        v.text("help_3", "Settings and Controls are shared with the SDL frontend (nes.blood play): same settings.json and controls.json, saved as you change them here.", ui.StyleId.none())
+        v.text("help_4", "Spike limits: no audio or gamepad in the preview yet, .nes files only (no .zip), and the SDL player remains the full-featured player.", ui.StyleId.none())
     }
 }
 
 priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Load => s.want_load = true,
+        .Browse => s.want_browse = true,
         .PauseToggle => {
             if s.loaded {
                 s.paused = !s.paused
@@ -118,8 +300,72 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.machine.run_one_frame()
             }
         },
+        .Tab(n) => s.tab = n,
         .SetRom(text) => s.rom_path = text,
-        .SetMuted(b) => s.muted = b,
+        .SetMuted(b) => {
+            s.settings.mute = if b { 1 } else { 0 }
+            s.settings_dirty = true
+        },
+        .SetScale(n) => {
+            s.settings.scale = n
+            s.settings_dirty = true
+        },
+        .VolStep(d) => {
+            let v = resolved_volume(s) + d
+            s.settings.volume = if v < 0 { 0 } else if v > 100 { 100 } else { v }
+            s.settings_dirty = true
+        },
+        .SetAspect(b) => {
+            s.settings.aspect = if b { 1 } else { 0 }
+            s.settings_dirty = true
+        },
+        .SetFullscreen(b) => {
+            s.settings.fullscreen = if b { 1 } else { 0 }
+            s.settings_dirty = true
+        },
+        .SetRewind(n) => {
+            s.settings.rewind_seconds = n
+            s.settings_dirty = true
+        },
+        .SlotSave(n) => s.want_save_slot = .Some(n),
+        .SlotLoad(n) => s.want_load_slot = .Some(n),
+        .LoadRecent(i) => {
+            let idx = i.to_u64()
+            if idx < s.settings.recents.len() {
+                s.rom_path = s.settings.recents[idx].clone()
+                s.want_load = true
+            }
+        },
+        .SetCheatText(text) => s.cheat_text = text,
+        .CheatAdd => {
+            let decoded = try {
+                Option.Some(nes.decode_game_genie(s.cheat_text)?)
+            } catch {
+                nes.CheatError { message } => {
+                    s.status = message
+                    .None
+                },
+            }
+            if decoded is .Some(cheat) {
+                s.machine.cart.cheats.push(cheat)
+                s.status = "Cheat added"
+            }
+        },
+        .CheatClear => {
+            s.machine.cart.cheats.clear()
+            s.status = "Cheats cleared"
+        },
+        .SetBind(player, idx, text) => {
+            let i = idx.to_u64()
+            if i < 8 {
+                if player == 2 {
+                    s.binds2[i] = text
+                } else {
+                    s.binds1[i] = text
+                }
+                s.controls_dirty = true
+            }
+        },
         .Press(bits) => {
             s.held |= bits
             cmds.after(std.time.millis(120), Msg.Release(bits))
@@ -127,6 +373,20 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Release(bits) => s.held &= ~bits,
         .Quit => cmds.quit(),
     }
+}
+
+priv fn note_recent(mut s: State) {
+    s.settings.last_rom = s.rom_path.clone()
+    let old = std.mem.take(mut s.settings.recents)
+    s.settings.recents.push(s.rom_path.clone())
+    let i: u64 = 0
+    while i < old.len() && s.settings.recents.len() < 8 {
+        if old[i] != s.rom_path {
+            s.settings.recents.push(old[i].clone())
+        }
+        i += 1
+    }
+    s.settings_dirty = true
 }
 
 priv fn try_load(mut s: State) needs { std.sys.Fs } {
@@ -154,6 +414,85 @@ priv fn try_load(mut s: State) needs { std.sys.Fs } {
     s.paused = false
     s.held = 0
     s.status = "Loaded. Arrows/X/Z/Enter play."
+    note_recent(mut s)
+}
+
+priv fn browse_files(mut s: State) needs { ui.desktop.Host } {
+    let picked = try {
+        ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a NES ROM"), allowed_extensions: ["nes"] })?
+    } catch {
+        err => {
+            let _ = err
+            s.status = "File dialog unavailable here; type the path instead"
+            return
+        },
+    }
+    if picked is .Some(paths) {
+        if paths.len() > 0 {
+            s.rom_path = paths[0].clone()
+            s.want_load = true
+        }
+    }
+}
+
+priv fn save_slot(mut s: State, n: u8) needs { std.sys.Fs } {
+    if !s.loaded {
+        s.status = "Load a ROM first"
+        return
+    }
+    let path = slot_path_gui(s.rom_path, n)
+    try {
+        std.sys.Fs.write(path, s.machine.save_state_file())?
+        s.status = "Saved slot ${n.to_u64()}"
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            let _ = kind
+            s.status = "Could not save slot: $failed"
+        },
+    }
+}
+
+priv fn load_slot(mut s: State, n: u8) needs { std.sys.Fs } {
+    if !s.loaded {
+        s.status = "Load a ROM first"
+        return
+    }
+    let path = slot_path_gui(s.rom_path, n)
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            let _ = kind
+            s.status = if path_exists_gui(path) { "Could not read slot" } else { "Slot ${n.to_u64()} is empty" }
+            return
+        },
+    }
+    let ok = try {
+        s.machine.load_state_file(data)?
+    } catch {
+        nes.StateError { message } => {
+            s.status = message
+            false
+        },
+    }
+    if ok {
+        s.status = "Loaded slot ${n.to_u64()}"
+        s.paused = false
+    } else {
+        s.status = "Slot ${n.to_u64()} is corrupt or for another ROM"
+    }
+}
+
+priv fn path_exists_gui(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn refresh_slots(mut s: State) needs { std.sys.Fs } {
+    let n: u64 = 1
+    while n <= 9 {
+        s.slot_exists[n - 1] = if s.loaded { path_exists_gui(slot_path_gui(s.rom_path, n.to_u8())) } else { false }
+        n += 1
+    }
 }
 
 priv fn upload_frame(handle: u64, s: State) needs { ui.WindowHost } {
@@ -173,14 +512,21 @@ priv fn upload_frame(handle: u64, s: State) needs { ui.WindowHost } {
 }
 
 // Turn pump mirrors ui.app.run's loop so the spike owns the state directly
-// (Machine is not Copy) and can upload frames between turns.
-pub fn run() -> u8 needs { ui.WindowHost, std.sys.Host } {
+// (Machine is not Copy) and can do file IO / uploads between turns.
+pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = fresh_state()
+    s.settings = load_gui_settings()
+    let binds = load_gui_binds()
+    s.binds1 = binds.p1
+    s.binds2 = binds.p2
     let args = std.os.args()
     if args.len() > 0 {
         s.rom_path = args[0].clone()
+        s.want_load = true
+    } else if !s.settings.last_rom.is_empty() {
+        s.rom_path = s.settings.last_rom.clone()
         s.want_load = true
     }
     if ui.ExternalSlot.new(1u32) is .Some(slot) {
@@ -193,17 +539,38 @@ pub fn run() -> u8 needs { ui.WindowHost, std.sys.Host } {
     while !r.should_exit() {
         clean = false
         r.sh.clear()
-        r.sh.window(ui.app.MAIN, "nes.blood - pkg/ui spike", 1060.0, 580.0)
+        r.sh.window(ui.app.MAIN, "nes.blood", 1060.0, 580.0)
         r.sh.every("tick", std.time.millis(16), Msg.Tick)
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
             opened = true
         }
+        if s.want_browse {
+            s.want_browse = false
+            browse_files(mut s)
+        }
         if s.want_load {
             s.want_load = false
             try_load(mut s)
         }
+        if s.want_save_slot is .Some(n) {
+            s.want_save_slot = .None
+            save_slot(mut s, n)
+        }
+        if s.want_load_slot is .Some(n) {
+            s.want_load_slot = .None
+            load_slot(mut s, n)
+        }
+        if s.settings_dirty {
+            s.settings_dirty = false
+            save_gui_settings(s.settings)
+        }
+        if s.controls_dirty {
+            s.controls_dirty = false
+            save_gui_binds(GuiBinds { p1: s.binds1.clone(), p2: s.binds2.clone() })
+        }
+        refresh_slots(mut s)
         if s.loaded {
             upload_frame(r.window_handle(ui.app.MAIN), s)
         }
@@ -212,7 +579,16 @@ pub fn run() -> u8 needs { ui.WindowHost, std.sys.Host } {
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
-                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    if r.check_quit_after_step() {
+                        if s.settings_dirty {
+                            save_gui_settings(s.settings)
+                        }
+                        if s.controls_dirty {
+                            save_gui_binds(GuiBinds { p1: s.binds1.clone(), p2: s.binds2.clone() })
+                        }
+                        clean = true
+                        return 0u8
+                    }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp
@@ -246,7 +622,7 @@ pub fn run() -> u8 needs { ui.WindowHost, std.sys.Host } {
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.sys.Host } {
         gui.run()
     }
 }

@@ -1,0 +1,198 @@
+namespace gui
+
+pub struct GuiBinds {
+    pub p1: [str; 8]
+    pub p2: [str; 8]
+}
+
+pub fn GuiBinds.defaults() -> GuiBinds {
+    GuiBinds {
+        p1: ["X", "Z", "Right Shift", "Return", "Up", "Down", "Left", "Right"],
+        p2: ["H", "G", "U", "O", "I", "K", "J", "L"],
+    }
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return "$xdg/nes.blood"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "$home/.config/nes.blood"
+    }
+    ""
+}
+
+pub fn gui_settings_path() -> str needs { std.sys.Env } {
+    let dir = config_dir()
+    if dir.is_empty() {
+        return ""
+    }
+    "$dir/settings.json"
+}
+
+pub fn gui_controls_path() -> str needs { std.sys.Env } {
+    let dir = config_dir()
+    if dir.is_empty() {
+        return ""
+    }
+    "$dir/controls.json"
+}
+
+priv fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { path: failed, kind } => {
+                let _ = failed
+                let _ = kind
+                return false
+            },
+        }
+    }
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            let _ = failed
+            let _ = kind
+            false
+        },
+    }
+}
+
+pub fn load_gui_settings() -> nes.Settings needs { std.sys.Fs, std.sys.Env } {
+    let s = nes.Settings.default()
+    let path = gui_settings_path()
+    if path.is_empty() {
+        return s
+    }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return s
+    }
+    let bytes = std.sys.Fs.read(path) ?? return s
+    nes.parse_settings(std.bytes.Bytes.from_vec(bytes).into_str_lossy())
+}
+
+pub fn save_gui_settings(s: nes.Settings) needs { std.sys.Fs, std.sys.Env } {
+    let path = gui_settings_path()
+    if path.is_empty() {
+        return
+    }
+    let _ = write_text_file(path, nes.format_settings(s))
+}
+
+priv fn bind_name(i: u64) -> str {
+    match i {
+        0 => "a",
+        1 => "b",
+        2 => "select",
+        3 => "start",
+        4 => "up",
+        5 => "down",
+        6 => "left",
+        _ => "right",
+    }
+}
+
+priv fn read_binds_into(doc: view std.json.Value, key: str, mut binds: [str; 8]) {
+    let node = doc.get_view(key) ?? return
+    if !node.is_object() {
+        return
+    }
+    for i in 0u64..8 {
+        if node.get_view(bind_name(i)) is .Some(v) {
+            if v.as_str() is .Some(text) {
+                if !text.is_empty() {
+                    binds[i] = text
+                }
+            }
+        }
+    }
+}
+
+pub fn load_gui_binds() -> GuiBinds needs { std.sys.Fs, std.sys.Env } {
+    let binds = GuiBinds.defaults()
+    let path = gui_controls_path()
+    if path.is_empty() {
+        return binds
+    }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return binds
+    }
+    let bytes = std.sys.Fs.read(path) ?? return binds
+    let text = std.bytes.Bytes.from_vec(bytes).into_str_lossy()
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return binds,
+    }
+    if parsed.is_object() {
+        read_binds_into(parsed, "player1", mut binds.p1)
+        read_binds_into(parsed, "player2", mut binds.p2)
+    }
+    binds
+}
+
+priv fn write_player_json(mut out: std.bytes.Bytes, key: str, binds: [str; 8], last: bool) {
+    out.push_str("\"")
+    out.push_str(key)
+    out.push_str("\":{")
+    for i in 0u64..8 {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("\"")
+        out.push_str(bind_name(i))
+        out.push_str("\":\"")
+        nes.push_json_escaped(mut out, binds[i])
+        out.push_str("\"")
+    }
+    out.push_str("}")
+    if !last {
+        out.push_byte(',')
+    }
+}
+
+pub fn save_gui_binds(binds: GuiBinds) needs { std.sys.Fs, std.sys.Env } {
+    let path = gui_controls_path()
+    if path.is_empty() {
+        return
+    }
+    let gp: [str; 8] = ["SOUTH", "EAST", "BACK", "START", "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT"]
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{")
+    write_player_json(mut out, "player1", binds.p1, false)
+    write_player_json(mut out, "player2", binds.p2, false)
+    write_player_json(mut out, "gamepad1", gp, false)
+    write_player_json(mut out, "gamepad2", gp, true)
+    out.push_str("}\n")
+    let _ = write_text_file(path, out.into_str_lossy())
+}
+
+pub fn slot_path_gui(rom: str, slot: u8) -> str {
+    let split: u64 = 0
+    let dot: u64 = 0
+    let i: u64 = 0
+    while i < rom.len() {
+        let b = rom.byte(i)
+        if b == '/' || b == '\\' {
+            split = i + 1
+            dot = 0
+        } else if b == '.' {
+            dot = i
+        }
+        i += 1
+    }
+    let stem_end = if dot > split { dot } else { rom.len() }
+    let out = std.bytes.Bytes.with_capacity(rom.len() + 24)
+    out.push_str(rom[..stem_end])
+    out.push_str(".slot")
+    out.push_u64(slot.to_u64())
+    out.push_str(".bnes")
+    out.into_str_lossy()
+}

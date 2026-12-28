@@ -19,10 +19,61 @@ test "load message defers to the loop and rom path edits stick" {
     assert s.want_load
 }
 
+test "tabs settings and volume edits mark settings dirty" {
+    let s = fresh_state()
+    let c = ui.Cmds.new()
+    on(mut s, Msg.Tab(1), mut c)
+    assert s.tab == 1
+    on(mut s, Msg.SetScale(2), mut c)
+    assert s.settings.scale == 2
+    assert s.settings_dirty
+    on(mut s, Msg.VolStep(10), mut c)
+    assert s.settings.volume == 100
+    on(mut s, Msg.VolStep(-10), mut c)
+    assert s.settings.volume == 90
+    on(mut s, Msg.SetAspect(true), mut c)
+    assert s.settings.aspect == 1
+}
+
+test "slot save load defer and bind edits mark controls dirty" {
+    let s = fresh_state()
+    let c = ui.Cmds.new()
+    on(mut s, Msg.SlotSave(3), mut c)
+    assert s.want_save_slot is .Some(3)
+    on(mut s, Msg.SlotLoad(4), mut c)
+    assert s.want_load_slot is .Some(4)
+    on(mut s, Msg.SetBind(1, 0, "Q"), mut c)
+    assert s.binds1[0] == "Q"
+    assert s.controls_dirty
+}
+
+test "cheat add decodes valid codes and rejects bad ones" {
+    let s = fresh_state()
+    let c = ui.Cmds.new()
+    on(mut s, Msg.SetCheatText("SXIOPO"), mut c)
+    on(mut s, Msg.CheatAdd, mut c)
+    assert s.machine.cart.cheats.len() == 1
+    assert s.status == "Cheat added"
+    on(mut s, Msg.SetCheatText("BAD"), mut c)
+    on(mut s, Msg.CheatAdd, mut c)
+    assert s.machine.cart.cheats.len() == 1
+    on(mut s, Msg.CheatClear, mut c)
+    assert s.machine.cart.cheats.len() == 0
+}
+
 test "draw runs headless against the fake shell" {
     let s = fresh_state()
     let w = ui.Scene.open<Msg>(64, 320.0, 160.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert s.status == "No ROM loaded"
+    let s2 = fresh_state()
+    s2.tab = 1
+    let _ = w.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    let s3 = fresh_state()
+    s3.tab = 2
+    let _ = w.step_with(s3, mut sh, ui.OutlineText {}, draw)
+    let s4 = fresh_state()
+    s4.tab = 3
+    let _ = w.step_with(s4, mut sh, ui.OutlineText {}, draw)
 }

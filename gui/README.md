@@ -14,12 +14,21 @@ blood build gui.main -o ../bin/nes.blood-gui
 ## What the spike proves
 
 - A native `pkg/ui` window (via `ui.app.Runner`, mirroring `ui.app.run`'s
-  turn pump) with a screen pane and an inspector column: ROM path field,
-  Load/Pause/Reset buttons, mute toggle, status and frame-counter text.
+  turn pump) with Library / Settings / Controls / Help tabs.
 - The live NES frame: the pure `nes_core` Machine runs in the GUI state,
   and each turn the frame is converted to RGBA and uploaded to an external
   texture slot (`WindowHost.upload_external`, slot 1) shown with
   `v.image`. Zelda's title screen renders correctly at 512x480.
+- Library: ROM path field, Browse... (`ui.desktop` file dialog, path
+  field fallback where unsupported), Load/Pause/Reset, a recents list
+  persisted in `settings.json`, per-slot Save/Load for the 9 quick-save
+  `.bnes` files with occupied/empty state, and Game Genie cheat
+  add/list/clear against the preview machine.
+- Settings: scale, 4:3 aspect, fullscreen-on-launch, volume, mute, and
+  rewind length, persisted immediately to the same `settings.json` the
+  SDL frontend uses (the parse/format logic now lives in `nes_core`).
+- Controls: editable Player 1/2 key-name fields persisted to the same
+  `controls.json` the SDL frontend reads.
 - Input: keyboard shortcuts (arrows/X/Z/Enter/Space) become timed NES
   button holds (press message + `cmds.after` release). P/R/Esc work.
 - Timing: a `Shell.every` 16ms tick steps the emulator in `on(.Tick)`.
@@ -36,8 +45,9 @@ blood build gui.main -o ../bin/nes.blood-gui
   default dark theme; a real UI needs `ui.kit` controls (switches,
   sliders, dialogs) and theme tokens.
 - Load is deferred from `on` to the loop (file IO needs `std.sys.Fs`),
-  only `.nes` files load in the spike, and there are no save-state
-  controls yet.
+  and only `.nes` files load in the spike (no `.zip` yet). The Browse
+  dialog uses `ui.desktop`, which is stubbed on Linux (the path field is
+  the fallback there).
 - Linux builds of a `ui` frontend need Clang 19+, a Vulkan driver, and
   wgpu-native v29 plus the Wayland/XCB/xkbcommon/FreeType/HarfBuzz/
   Fontconfig dev packages — a much heavier packaging story than SDL3.

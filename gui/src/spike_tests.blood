@@ -1,0 +1,28 @@
+namespace gui
+
+test "press and release messages drive held buttons" {
+    let s = fresh_state()
+    let c = ui.Cmds.new()
+    on(mut s, Msg.Press(0x80), mut c)
+    assert s.held == 0x80
+    on(mut s, Msg.Release(0x80), mut c)
+    assert s.held == 0
+}
+
+test "load message defers to the loop and rom path edits stick" {
+    let s = fresh_state()
+    let c = ui.Cmds.new()
+    on(mut s, Msg.SetRom("/tmp/game.nes"), mut c)
+    assert s.rom_path == "/tmp/game.nes"
+    assert !s.want_load
+    on(mut s, Msg.Load, mut c)
+    assert s.want_load
+}
+
+test "draw runs headless against the fake shell" {
+    let s = fresh_state()
+    let w = ui.Scene.open<Msg>(64, 320.0, 160.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.status == "No ROM loaded"
+}

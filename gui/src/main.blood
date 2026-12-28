@@ -1,0 +1,252 @@
+namespace gui
+
+// Spike: can pkg/ui host a playable nes.blood frontend?
+// - Real window/controls (field, buttons, toggle) via ui.View leaves.
+// - Live NES frame via an external texture slot (Window.upload_external).
+// - Emulator ticked from the window loop; keyboard holds simulated with
+//   press + timed release messages.
+// Out of scope for the spike: audio, gamepads, .zip ROMs, file dialogs.
+
+pub enum Msg {
+    Load
+    PauseToggle
+    Reset
+    StepOnce
+    Tick
+    Quit
+    SetRom(str)
+    SetMuted(bool)
+    Press(u8)
+    Release(u8)
+}
+
+pub struct State {
+    pub machine: nes.Machine
+    pub loaded: bool
+    pub want_load: bool
+    pub rom_path: str
+    pub status: str
+    pub paused: bool
+    pub held: u8
+    pub muted: bool
+    pub slot: Option<ui.ExternalSlot>
+    pub live: ui.ImageId
+}
+
+priv fn fresh_state() -> State {
+    State {
+        machine: nes.Machine.power_on(nes.Cart.empty()),
+        loaded: false,
+        want_load: false,
+        rom_path: "",
+        status: "No ROM loaded",
+        paused: false,
+        held: 0,
+        muted: false,
+        slot: .None,
+        live: ui.ImageId.none(),
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+        v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, Msg.PauseToggle)
+        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, Msg.Reset)
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Press(0x10))
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Press(0x20))
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Press(0x40))
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Press(0x80))
+        v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, Msg.Press(0x01))
+        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods {}, Msg.Press(0x02))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Press(0x08))
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Press(0x01))
+        v.text("title", "nes.blood — pkg/ui spike", ui.StyleId.none())
+        v.row("main", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
+            v.col("screen", ui.Box { gap: 8.0 }) { mut v =>
+                if s.loaded {
+                    v.image("view", ui.Size { w: 512.0, h: 480.0 }, s.live)
+                } else {
+                    v.col("empty", ui.Box { w: .Fixed { pt: 512.0 }, h: .Fixed { pt: 480.0 }, gap: 8.0 }) { mut v =>
+                        v.text("empty_title", "No ROM loaded", ui.StyleId.none())
+                        v.text("empty_hint", "Enter a .nes path on the right, then choose Load.", ui.StyleId.none())
+                    }
+                }
+                v.text("frame", "Frame ${s.machine.ppu.frame}", ui.StyleId.none())
+            }
+            v.col("inspector", ui.Box { w: .Fixed { pt: 280.0 }, gap: 10.0 }) { mut v =>
+                v.field("rom", "ROM path (.nes)", s.rom_path, ui.FieldSpec {}, { move t => Msg.SetRom(t) })
+                v.row("transport", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button("load", "Load", Msg.Load)
+                    v.button("pause", if s.paused { "Resume" } else { "Pause" }, Msg.PauseToggle)
+                    v.button("reset", "Reset", Msg.Reset)
+                }
+                v.toggle_on("mute", "Mute (no audio in spike)", s.muted, { b => Msg.SetMuted(b) })
+                v.text("status", s.status, ui.StyleId.none())
+                v.text("help", "Arrows / X / Z / Enter / Space send NES buttons. P pause, R reset, Esc quit.", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Load => s.want_load = true,
+        .PauseToggle => {
+            if s.loaded {
+                s.paused = !s.paused
+            }
+        },
+        .Reset => {
+            if s.loaded {
+                s.machine.power_cycle()
+                s.held = 0
+            }
+        },
+        .StepOnce => {
+            if s.loaded {
+                s.machine.set_buttons(1, s.held)
+                s.machine.run_one_frame()
+            }
+        },
+        .Tick => {
+            if s.loaded && !s.paused {
+                s.machine.set_buttons(1, s.held)
+                s.machine.set_buttons(2, 0)
+                s.machine.run_one_frame()
+            }
+        },
+        .SetRom(text) => s.rom_path = text,
+        .SetMuted(b) => s.muted = b,
+        .Press(bits) => {
+            s.held |= bits
+            cmds.after(std.time.millis(120), Msg.Release(bits))
+        },
+        .Release(bits) => s.held &= ~bits,
+        .Quit => cmds.quit(),
+    }
+}
+
+priv fn try_load(mut s: State) needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(s.rom_path)?
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            let _ = kind
+            s.status = "Could not read ROM: $failed"
+            s.loaded = false
+            return
+        },
+    }
+    let cart = try {
+        nes.Cart.load(bytes)?
+    } catch {
+        nes.CartError { message } => {
+            s.status = message
+            s.loaded = false
+            return
+        },
+    }
+    s.machine = nes.Machine.power_on(move cart)
+    s.loaded = true
+    s.paused = false
+    s.held = 0
+    s.status = "Loaded. Arrows/X/Z/Enter play."
+}
+
+priv fn upload_frame(handle: u64, s: State) needs { ui.WindowHost } {
+    if handle != 0 && s.slot is .Some(slot) {
+        let rgb = nes.frame_rgb_with(s.machine.ppu.fb, s.machine.ppu.scanline_emph, nes.default_palette())
+        let px: Vec<u8> = []
+        let i: u64 = 0
+        while i < 61440 {
+            px.push(rgb[i * 3])
+            px.push(rgb[i * 3 + 1])
+            px.push(rgb[i * 3 + 2])
+            px.push(255)
+            i += 1
+        }
+        let _ = ui.WindowHost.upload_external(handle, slot.raw.to_u64(), px.view_of(), 256, 240, 256 * 4, ui.pixel_order_raw(ui.PixelOrder.Rgba8))
+    }
+}
+
+// Turn pump mirrors ui.app.run's loop so the spike owns the state directly
+// (Machine is not Copy) and can upload frames between turns.
+pub fn run() -> u8 needs { ui.WindowHost, std.sys.Host } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = fresh_state()
+    let args = std.os.args()
+    if args.len() > 0 {
+        s.rom_path = args[0].clone()
+        s.want_load = true
+    }
+    if ui.ExternalSlot.new(1u32) is .Some(slot) {
+        s.slot = .Some(slot)
+        s.live = ui.ImageId.external(slot)
+    }
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "nes.blood - pkg/ui spike", 1060.0, 580.0)
+        r.sh.every("tick", std.time.millis(16), Msg.Tick)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        if s.want_load {
+            s.want_load = false
+            try_load(mut s)
+        }
+        if s.loaded {
+            upload_frame(r.window_handle(ui.app.MAIN), s)
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        gui.run()
+    }
+}

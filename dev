@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 export PATH="${HOME}/.local/blood:${HOME}/.blood/bin:${PATH}"
-export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.23}"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
 
 CMD="${1:-}"
 shift || true
@@ -20,7 +20,7 @@ trap 'code=$?; printf "{\"time\":\"%s\",\"command\":\"%s\",\"exit\":%s,\"seconds
 
 need_blood() {
   if ! command -v blood >/dev/null 2>&1; then
-    echo "blood 0.0.23 is not on PATH. See README.md for the verified install steps." >&2
+    echo "blood 0.0.25 is not on PATH. See README.md for the verified install steps." >&2
     exit 1
   fi
 }

@@ -1,6 +1,6 @@
 # Verification results
 
-Last verified locally on 2026-12-28 (macOS arm64, Blood 0.0.23) and in an
+Last verified locally on 2026-12-28 (macOS arm64, Blood 0.0.25) and in an
 Ubuntu 24.04 (arm64) container for the Linux build/package flow.
 
 | Check | Result |

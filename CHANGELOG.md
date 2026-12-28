@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Toolchain upgraded from Blood 0.0.23 to 0.0.25 (0.0.24 migration rules applied; `verify` test dependency updated). Battery/save writes now go through `std.sys.Fs.write_atomic` (exclusive temp + rename, symlink-safe).
+- Seeded property tests and a `pkg/verify` fuzz property for save-state robustness, plus an exhaustive model-conformance proof for the rewind ring.
+- MMC3A Rev A reload-trigger fix; `mmc3_test_2` 6-MMC3_alt now asserted via a NES 2.0 submapper 4.1 header patch in the ROM suite.
+
 ## v1.0.0
 
 First public release of nes.blood, an NTSC NES emulator written in Blood 0.0.23.

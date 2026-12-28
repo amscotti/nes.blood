@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Install Blood 0.0.23 from the verified GitHub release archives.
+# Install Blood 0.0.25 from the verified GitHub release archives.
 set -euo pipefail
 
-VERSION="0.0.23"
+VERSION="0.0.25"
 BASE="https://github.com/anomalyco/blood/releases/download/v${VERSION}"
 DEST="${BLOOD_INSTALL_DIR:-$HOME/.local/blood}"
 

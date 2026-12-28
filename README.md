@@ -1,6 +1,6 @@
 # nes.blood
 
-An experiment in building a Nintendo Entertainment System (NES) emulator in [Blood](https://github.com/anomalyco/blood) 0.0.23 — capable of playing real games. The CPU, PPU, APU, cartridge mappers, and controllers are all implemented in Blood in this repository; SDL3 is used only for the window, keyboard, gamepad, and audio, through `native/sdl_glue.c`.
+An experiment in building a Nintendo Entertainment System (NES) emulator in [Blood](https://github.com/anomalyco/blood) 0.0.25 — capable of playing real games. The CPU, PPU, APU, cartridge mappers, and controllers are all implemented in Blood in this repository; SDL3 is used only for the window, keyboard, gamepad, and audio, through `native/sdl_glue.c`.
 
 ![nes.blood running The Legend of Zelda at its title screen](docs/nes.blood.png)
 
@@ -20,19 +20,19 @@ Verify downloads against the published `SHA256SUMS.txt` (`shasum -a 256 -c SHA25
 
 ## Requirements
 
-- Blood 0.0.23 on `PATH`
+- Blood 0.0.25 on `PATH`
 - Clang
 - SDL3 as a shared library, found through `pkg-config` or Homebrew, or built by `setup-sdl3.sh`
 
-Blood 0.0.23 is published at [anomalyco/blood v0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The official installer is `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` and installs under `$HOME/.blood`. This repo's `tools/install-blood.sh` does the verified manual install for you (checksum check, unpack under `~/.local/blood`). A manual install can download the matching archive and `SHA256SUMS.txt` from that release, verify the checksum, and unpack `blood` into `$HOME/.local/blood`. Linux builds of the Blood toolchain need glibc 2.27 or newer. The macOS archive is Apple Silicon only.
+Blood 0.0.25 is published at [anomalyco/blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). The official installer is `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` and installs under `$HOME/.blood`. This repo's `tools/install-blood.sh` does the verified manual install for you (checksum check, unpack under `~/.local/blood`). A manual install can download the matching archive and `SHA256SUMS.txt` from that release, verify the checksum, and unpack `blood` into `$HOME/.local/blood`. Linux builds of the Blood toolchain need glibc 2.27 or newer. The macOS archive is Apple Silicon only.
 
 ```sh
 # Linux x86_64 example. Use linux-arm64 or macos-arm64 on those hosts.
-curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.23/SHA256SUMS.txt
-curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
-grep 'blood-0.0.23-linux-x86_64.tar.gz' SHA256SUMS.txt | sha256sum -c
+curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.25/SHA256SUMS.txt
+curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+grep 'blood-0.0.25-linux-x86_64.tar.gz' SHA256SUMS.txt | sha256sum -c
 mkdir -p "$HOME/.local/blood"
-tar xzf blood-0.0.23-linux-x86_64.tar.gz -C "$HOME/.local/blood"
+tar xzf blood-0.0.25-linux-x86_64.tar.gz -C "$HOME/.local/blood"
 export PATH="$HOME/.local/blood:$PATH"
 ```
 
@@ -177,7 +177,7 @@ The unit suite also carries seeded property tests (save-state round-trip and con
 
 ## CI
 
-GitHub Actions installs Blood 0.0.23 from the verified release archives above, installs or builds SDL3, then runs `./dev lint`, `./dev check`, `./dev build`, `./dev test`, `./dev test-roms`, and `./dev bench 120`. Tag builds named `v*` assert the tag matches `package.blood`, then upload Linux and macOS archives (with `CHANGELOG.md` as the release notes). `tools/package-release.sh` bundles the SDL3 library and its license next to the binary (macOS: `libSDL3.0.dylib` with an `@loader_path` reference, ad-hoc re-signed; Linux: `libSDL3.so.0` with a `$ORIGIN` rpath via `patchelf`), smoke-tests the packaged binary on a generated ROM, and writes a deterministic, checksummed archive — so release downloads run without a system SDL3 install.
+GitHub Actions installs Blood 0.0.25 from the verified release archives above, installs or builds SDL3, then runs `./dev lint`, `./dev check`, `./dev build`, `./dev test`, `./dev test-roms`, and `./dev bench 120`. Tag builds named `v*` assert the tag matches `package.blood`, then upload Linux and macOS archives (with `CHANGELOG.md` as the release notes). `tools/package-release.sh` bundles the SDL3 library and its license next to the binary (macOS: `libSDL3.0.dylib` with an `@loader_path` reference, ad-hoc re-signed; Linux: `libSDL3.so.0` with a `$ORIGIN` rpath via `patchelf`), smoke-tests the packaged binary on a generated ROM, and writes a deterministic, checksummed archive — so release downloads run without a system SDL3 install.
 
 ## Dependencies
 

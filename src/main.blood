@@ -360,24 +360,7 @@ priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.
 }
 
 pub fn write_file_atomic(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let tmp = path.clone()
-    tmp.push(".tmp")
-    std.sys.Fs.write(tmp, bytes)?
-    try {
-        std.sys.Fs.rename(tmp, path)?
-    } catch {
-        std.sys.IoError { path: failed, kind } => {
-            try {
-                std.sys.Fs.remove(tmp)?
-            } catch {
-                std.sys.IoError { path: ignored, kind: ignored_kind } => {
-                    let _ = ignored
-                    let _ = ignored_kind
-                },
-            }
-            fail std.sys.IoError { path: failed.clone(), kind }
-        },
-    }
+    std.sys.Fs.write_atomic(path, bytes)?
 }
 
 priv fn load_spans(path: str) -> Vec<InputSpan> needs { std.sys.Fs } fails { std.sys.IoError, InputError } {

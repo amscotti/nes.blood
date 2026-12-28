@@ -28,6 +28,10 @@ jobs:
         run: brew install sdl3 pkg-config
       - name: Install Blood 0.0.23
         run: bash tools/install-blood.sh
+      - name: Fetch locked packages
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          blood pkg fetch
       - name: Assert tag matches package version
         run: |
           pkg_version="$(awk '/version:/ { gsub(/"/, "", $2); print $2; exit }' package.blood)"

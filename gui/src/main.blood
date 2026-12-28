@@ -189,8 +189,8 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         let img_w = img_h * 256.0 / 240.0
         let stage_w = img_w + 20.0
         v.row("main", ui.Box { gap: 16.0, h: .Fill }) { mut v =>
-            v.col("screen", ui.Box { w: .Fixed { pt: stage_w }, gap: 10.0 }) { mut v =>
-                v.col("bezel", ui.Box { style: styles.bezel, align: .Center }) { mut v =>
+            v.col("screen", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                v.col("bezel", ui.Box { w: .Hug, style: styles.bezel, align: .Center }) { mut v =>
                     if s.loaded {
                         v.image("view", ui.Size { w: img_w, h: img_h }, s.live)
                     } else {

@@ -174,6 +174,23 @@ pub fn save_gui_binds(binds: GuiBinds) needs { std.sys.Fs, std.sys.Env } {
     let _ = write_text_file(path, out.into_str_lossy())
 }
 
+pub fn base_name(path: str) -> str {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last = i + 1
+        }
+        i += 1
+    }
+    if last < path.len() {
+        path[last..].clone()
+    } else {
+        path.clone()
+    }
+}
+
 pub fn slot_path_gui(rom: str, slot: u8) -> str {
     let split: u64 = 0
     let dot: u64 = 0

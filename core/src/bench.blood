@@ -1,5 +1,8 @@
 namespace nes
 
+// Discovered by `blood bench` (bench_run_frame); dead-code lint flags
+// this file because bench entry points are not reachable from main().
+
 priv fn bench_nrom() -> Vec<u8> {
     let rom: Vec<u8> = Vec.filled(16 + 16384 + 8192, 0)
     rom[0] = 0x4E

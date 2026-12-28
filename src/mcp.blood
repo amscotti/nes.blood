@@ -42,26 +42,11 @@ pub fn Session.new() -> Session {
     }
 }
 
-priv fn battery_path(path: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(path.len() + 4)
-    out.push_str(rom_stem(path))
-    out.push_str(".sav")
-    out.into_str_lossy()
-}
-
 priv fn session_sav_path(s: Session) -> str {
     if s.sram_path.is_empty() {
-        battery_path(s.rom_name)
+        default_sav(s.rom_name)
     } else {
         s.sram_path.clone()
-    }
-}
-
-priv fn sav_path_for_rom(rom_path: str, sram_override: str) -> str {
-    if sram_override.is_empty() {
-        battery_path(rom_path)
-    } else {
-        sram_override.clone()
     }
 }
 
@@ -474,7 +459,7 @@ pub fn Session.call_tool(mut s: Session, name: str, args: Option<view std.json.V
         }
         let next_machine = Machine.power_on(move cart)
         let next_sram = arg_str(args, "sram_path")
-        let next_sav = sav_path_for_rom(path, next_sram)
+        let next_sav = sav_path_for(path, next_sram)
         let sav_data: Option<Vec<u8>> = .None
         if next_machine.cart.battery {
             let exists = std.sys.Fs.exists(next_sav) ?? false

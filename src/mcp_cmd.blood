@@ -1,0 +1,271 @@
+namespace nes
+
+priv fn mcp_title(loaded: bool, rom: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(rom.len() + 48)
+    if loaded {
+        buf.push_str("nes.blood MCP - ")
+        buf.push_str(rom_filename(rom))
+    } else {
+        buf.push_str("nes.blood MCP - Waiting for ROM")
+    }
+    buf.push_byte(0)
+    buf.into_vec()
+}
+
+priv fn write_json_line(json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(json.len() + 1)
+    buf.push_str(json)
+    buf.push_byte('\n')
+    std.sys.Stdio.write_out(buf.view_of())?
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn mcp_present_state(s: Session, mut last_title: Vec<u8>) needs { Sdl } {
+    let rgb = if s.loaded { frame_rgb_with(s.machine.ppu.fb, s.machine.ppu.scanline_emph, s.palette) } else { black_frame() }
+    Sdl.present(rgb)
+    set_title_if_changed(mcp_title(s.loaded, s.rom_name), mut last_title)
+}
+
+priv fn mcp_dispatch_line(mut s: Session, line: str, window: bool, mut last_title: Vec<u8>, mut next_ns: u64, mut quit: bool) needs { std.sys.Fs, std.sys.Stdio, Sdl } fails { std.sys.IoError } {
+    let trimmed = std.text.trim(line)
+    if trimmed.is_empty() {
+        return
+    }
+    if !window {
+        let reply = s.handle(trimmed)
+        if !reply.is_empty() {
+            write_json_line(reply)?
+        }
+        return
+    }
+    let frame_ns: u64 = 16_639_267
+    match s.prepare_window_steps(trimmed) {
+        .Ready { id, mode, steps } => {
+            for st in steps {
+                s.machine.set_buttons(st.player, st.buttons)
+                let f: u64 = 0
+                while f < st.frames {
+                    s.machine.run_one_frame()
+                    s.rewind.note_frame(s.machine)
+                    let buttons: [u8; 2] = [0, 0]
+                    let hot: [u8; 4] = [0, 0, 0, 0]
+                    if Sdl.poll(mut buttons, mut hot) != 0 {
+                        quit = true
+                        break
+                    }
+                    if buttons[0] != 0 {
+                        s.machine.set_buttons(1, s.machine.pad1.buttons | buttons[0])
+                    }
+                    if buttons[1] != 0 {
+                        s.machine.set_buttons(2, s.machine.pad2.buttons | buttons[1])
+                    }
+                    Sdl.present(frame_rgb_with(s.machine.ppu.fb, s.machine.ppu.scanline_emph, s.palette))
+                    let samples = s.machine.apu.take_samples()
+                    Sdl.queue_audio(samples, samples.len().to_i32())
+                    next_ns += frame_ns
+                    let now = Sdl.ticks_ns()
+                    if now < next_ns {
+                        let ms = ((next_ns - now) / 1_000_000).to_i32()
+                        Sdl.delay_ms(ms)
+                    } else {
+                        next_ns = now
+                    }
+                    f += 1
+                }
+                if quit {
+                    break
+                }
+            }
+            let reply = s.finish_window_steps(id, mode)
+            if !reply.is_empty() {
+                write_json_line(reply)?
+            }
+            set_title_if_changed(mcp_title(s.loaded, s.rom_name), mut last_title)
+        }
+        .NotApplicable => {
+            let reply = s.handle(trimmed)
+            if !reply.is_empty() {
+                write_json_line(reply)?
+            }
+            if s.loaded {
+                s.machine.apu.capture = true
+                let _ = s.machine.apu.take_samples()
+            }
+            Sdl.clear_audio()
+            let buttons: [u8; 2] = [0, 0]
+            let hot: [u8; 4] = [0, 0, 0, 0]
+            if Sdl.poll(mut buttons, mut hot) != 0 {
+                quit = true
+            }
+            mcp_present_state(s, mut last_title)
+            next_ns = Sdl.ticks_ns()
+        },
+    }
+}
+
+priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Sdl } fails { std.sys.IoError, PaletteError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("mcp"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom_opt = match parse_cli(args, ["--window"], ["--profile", "--palette"], false) {
+        .Ok { rom } => rom,
+        .Bad => {
+            usage()
+            return 2
+        },
+    }
+    let window = has_flag(args, "--window")
+    let s = Session.new()
+    s.palette = load_palette_opt(arg_value(args, "--palette"))?
+    if rom_opt is .Some(rom) {
+        try {
+            let bytes = read_rom_bytes(rom)?
+            let cart = Cart.load(bytes)?
+            s.machine = Machine.power_on(move cart)
+            s.loaded = true
+            s.rom_name = rom.clone()
+            let sav = default_sav(rom)
+            load_battery(mut s.machine, sav)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("io error: $path")
+                let _ = kind
+                return 1
+            }
+            CartError { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            RomError { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            SavError { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+    }
+    let profile = arg_value(args, "--profile")
+    if !profile.is_empty() {
+        try {
+            s.profile = load_profile(read_text(profile)?)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("io error: $path")
+                let _ = kind
+                return 1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bad profile")
+                return 1
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("bad profile")
+                let _ = at
+                return 1
+            }
+        }
+    }
+    let last_title: Vec<u8> = []
+    let next_ns: u64 = 0
+    let quit = false
+    if window {
+        if Sdl.open(3, 0) == 0 {
+            std.sys.Stdio.eprintln("could not open SDL window")
+            return 1
+        }
+        s.machine.apu.capture = true
+        next_ns = Sdl.ticks_ns()
+        mcp_present_state(s, mut last_title)
+    }
+    let chunk = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while !quit {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n > 0 {
+            pending.push_bytes(chunk.view_of())
+        }
+        while pos < pending.len() && !quit {
+            let cut = std.bytes.find_byte(pending.view_of(), pos, pending.len(), 0x0A)
+            if cut >= pending.len() {
+                break
+            }
+            let line_ok = true
+            let line = try {
+                pending.to_str_range(pos, cut)?
+            } catch {
+                std.Malformed { at } => {
+                    let _ = at
+                    line_ok = false
+                    ""
+                },
+            }
+            pos = cut + 1
+            if !line_ok {
+                std.sys.Stdio.eprintln("invalid utf-8 on stdin")
+                write_json_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"invalid utf-8\"}}")?
+                continue
+            }
+            mcp_dispatch_line(mut s, line, window, mut last_title, mut next_ns, mut quit)?
+        }
+        if pos >= pending.len() {
+            pending.clear()
+            pos = 0
+        } else if pos >= 4096 && pos >= pending.len() - pos {
+            let rem = pending.len() - pos
+            pending.copy_within(0, pos, rem)
+            pending.truncate(rem)
+            pos = 0
+        }
+        if n == 0 {
+            if !quit && pos < pending.len() {
+                let line_ok = true
+                let line = try {
+                    pending.to_str_range(pos, pending.len())?
+                } catch {
+                    std.Malformed { at } => {
+                        let _ = at
+                        line_ok = false
+                        ""
+                    },
+                }
+                if !line_ok {
+                    std.sys.Stdio.eprintln("invalid utf-8 on stdin")
+                    write_json_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"invalid utf-8\"}}")?
+                } else {
+                    mcp_dispatch_line(mut s, line, window, mut last_title, mut next_ns, mut quit)?
+                }
+            }
+            break
+        }
+    }
+    let exit_code: u8 = 0
+    if s.loaded {
+        if !try_flush_battery(mut s.machine, s.resolved_sav_path(), false) {
+            exit_code = 1
+        }
+    }
+    if window {
+        Sdl.close()
+    }
+    exit_code
+}
+

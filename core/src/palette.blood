@@ -117,7 +117,3 @@ pub fn frame_rgb_with(fb: [u8], scanline_emph: [u8], palette: [u8]) -> Vec<u8> {
     out
 }
 
-pub fn frame_rgb(fb: [u8]) -> Vec<u8> {
-    let no_emph: [u8; 0] = []
-    frame_rgb_with(fb, no_emph, PALETTE)
-}

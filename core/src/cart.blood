@@ -85,10 +85,6 @@ pub fn mapper_name(mapper: u16) -> str {
     }
 }
 
-pub fn MapperState.default_for(mapper: u16) -> MapperState {
-    MapperState.default_for_sub(mapper, 0)
-}
-
 pub fn MapperState.default_for_sub(mapper: u16, submapper: u8) -> MapperState {
     match mapper {
         1 => .Mmc1 {

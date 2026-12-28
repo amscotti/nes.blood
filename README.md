@@ -185,6 +185,10 @@ GitHub Actions installs Blood 0.0.25 from the verified release archives above, i
 - SDL3, dynamically linked, for the window front end only. Release archives bundle it next to `nes.blood` (`libSDL3.0.dylib` on macOS, `libSDL3.so.0` on Linux) together with `LICENSE-SDL3.txt`; building from source still needs a system SDL3. Linux desktops still need the usual X11/Wayland client libraries SDL3 links against.
 - No emulator library.
 
+## Architecture
+
+Two Blood packages: `nes_core` in `core/` is the pure, zero-FFI emulator (CPU/PPU/APU/mappers/state, no file or window access), and the root `nes.blood` package adds the SDL window (`play`), headless CLI (`run`/`info`/`trace`/`test`/`text`), MCP server, and all file IO (battery saves, settings, controls) on top of it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the layer map, dependency rules, extension recipes, and the Blood-upgrade checklist.
+
 ## Decisions
 
 - Power-on follows the spec: RAM is zero, A = X = Y = 0, SP = $FD, P = $24, 7 CPU cycles have elapsed, and the PPU starts at scanline 0, dot 21.

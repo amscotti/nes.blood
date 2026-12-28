@@ -1,0 +1,104 @@
+namespace nes
+
+pub fn default_sav(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 4)
+    out.push_str(rom_stem(path))
+    out.push_str(".sav")
+    out.into_str_lossy()
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes)?
+}
+
+pub fn write_file_atomic(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub struct SavError {
+    pub message: str
+}
+
+pub fn sav_path_for(rom: str, override_path: str) -> str {
+    if override_path.is_empty() {
+        default_sav(rom)
+    } else {
+        override_path.clone()
+    }
+}
+
+priv fn load_battery(mut m: Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError, SavError } {
+    if !m.cart.battery {
+        return
+    }
+    if !std.sys.Fs.exists(path)? {
+        return
+    }
+    let data = std.sys.Fs.read(path)?
+    if data.len() != m.cart.prg_ram.len() {
+        let msg = "battery save size does not match PRG-RAM: "
+        msg.push(path)
+        fail SavError { message: move msg }
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        m.cart.prg_ram[i] = data[i]
+        i += 1
+    }
+    m.cart.prg_ram_dirty = false
+}
+
+priv fn flush_battery(mut m: Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !m.cart.battery || !m.cart.prg_ram_dirty {
+        return
+    }
+    write_file_atomic(path, m.cart.prg_ram)?
+    m.cart.prg_ram_dirty = false
+}
+
+priv fn try_flush_battery(mut m: Machine, path: str, sav_disabled: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if sav_disabled {
+        return true
+    }
+    try {
+        flush_battery(mut m, path)?
+        true
+    } catch {
+        std.sys.IoError { path: failed, kind } => {
+            std.sys.Stdio.eprintln("io error flushing battery save: $failed")
+            let _ = kind
+            false
+        },
+    }
+}
+
+priv fn apply_load_state(mut m: Machine, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path.is_empty() {
+        return
+    }
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("save state file is missing")
+        fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.NotFound }
+    }
+    let data = std.sys.Fs.read(path)?
+    let loaded = try {
+        m.load_state_file(data)?
+    } catch {
+        StateError { message } => {
+            std.sys.Stdio.eprintln(message)
+            false
+        },
+    }
+    if !loaded {
+        std.sys.Stdio.eprintln("save state payload is corrupt")
+        fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.Invalid }
+    }
+}
+
+priv fn write_save_state(m: Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        return
+    }
+    std.sys.Fs.write(path, m.save_state_file())?
+}
+

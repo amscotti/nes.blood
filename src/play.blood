@@ -1,0 +1,606 @@
+namespace nes
+
+priv fn scale_samples(mut samples: Vec<i16>, volume: i32) {
+    if volume >= 100 {
+        return
+    }
+    if volume <= 0 {
+        for s in mut samples {
+            s = 0
+        }
+        return
+    }
+    for s in mut samples {
+        s = ((s.to_i32() * volume) / 100).to_i16()
+    }
+}
+
+priv fn slot_path(path: str, slot: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16)
+    out.push_str(rom_stem(path))
+    out.push_str(".slot")
+    out.push_u64(slot.to_u64())
+    out.push_str(".bnes")
+    out.into_str_lossy()
+}
+
+priv fn rom_filename(path: str) -> str {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last = i + 1
+        }
+        i += 1
+    }
+    path[last..].clone()
+}
+
+priv fn window_title(rom: str, slot: u8, paused: bool, rewinding: bool, fast: bool, muted: bool, cheats: bool, flash: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(rom.len() + flash.len() + 64)
+    buf.push_str("nes.blood - ")
+    buf.push_str(rom_filename(rom))
+    buf.push_str(" [Slot ")
+    buf.push_u64(slot.to_u64())
+    buf.push_byte(']')
+    if paused {
+        buf.push_str(" PAUSED")
+    }
+    if rewinding {
+        buf.push_str(" REWIND")
+    }
+    if fast {
+        buf.push_str(" FAST")
+    }
+    if muted {
+        buf.push_str(" MUTED")
+    }
+    if cheats {
+        buf.push_str(" CHEAT")
+    }
+    if !flash.is_empty() {
+        buf.push_str(" | ")
+        buf.push_str(flash)
+    }
+    buf.push_byte(0)
+    buf.into_vec()
+}
+
+priv fn cstr(text: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1)
+    buf.push_str(text)
+    buf.push_byte(0)
+    buf.into_vec()
+}
+
+priv fn apply_binds(binds: ControlBinds) needs { Sdl, std.sys.Stdio } {
+    Sdl.reset_binds()
+    let player: i32 = 0
+    while player < 2 {
+        let names = if player == 0 { binds.p1 } else { binds.p2 }
+        let i: i32 = 0
+        while i < 8 {
+            let encoded = cstr(names[i.to_u64()])
+            if Sdl.bind_key(player, i, encoded) == 0 {
+                let msg = "unknown controls key: "
+                msg.push(names[i.to_u64()])
+                std.sys.Stdio.eprintln(msg)
+            }
+            i += 1
+        }
+        let gnames = if player == 0 { binds.gp1 } else { binds.gp2 }
+        let j: i32 = 0
+        while j < 8 {
+            let gencoded = cstr(gnames[j.to_u64()])
+            if Sdl.bind_gamepad(player, j, gencoded) == 0 {
+                let gmsg = "unknown gamepad button: "
+                gmsg.push(gnames[j.to_u64()])
+                std.sys.Stdio.eprintln(gmsg)
+            }
+            j += 1
+        }
+        player += 1
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn screenshot_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("nes-screenshot.png")? {
+        return "nes-screenshot.png"
+    }
+    let i: u64 = 1
+    while i < 10000 {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("nes-screenshot-")
+        out.push_u64(i)
+        out.push_str(".png")
+        let candidate = out.into_str_lossy()
+        if !std.sys.Fs.exists(candidate)? {
+            return candidate
+        }
+        i += 1
+    }
+    "nes-screenshot.png"
+}
+
+priv fn path_from_bytes(bytes: [u8], n: i32) -> str {
+    if n <= 0 {
+        return ""
+    }
+    let take = n.to_u64()
+    std.bytes.Bytes.from_vec(bytes[..take].to_vec()).into_str_lossy()
+}
+
+priv fn black_frame() -> Vec<u8> {
+    let z: u8 = 0
+    Vec.filled(256 * 240 * 3, z)
+}
+
+priv fn empty_title() -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(48)
+    buf.push_str("nes.blood - Drop a ROM or press Ctrl+O")
+    buf.push_byte(0)
+    buf.into_vec()
+}
+
+priv fn empty_title_flash(flash: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(flash.len() + 48)
+    buf.push_str("nes.blood - Drop a ROM or press Ctrl+O | ")
+    buf.push_str(flash)
+    buf.push_byte(0)
+    buf.into_vec()
+}
+
+priv fn set_title_if_changed(move title: Vec<u8>, mut last_title: Vec<u8>) needs { Sdl } {
+    if !bytes_equal(title, last_title) {
+        Sdl.set_title(title)
+        last_title = move title
+    }
+}
+
+priv fn try_load_play_rom(path: str) -> Option<Machine> needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded = try {
+        load_rom(path)?
+    } catch {
+        CartError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return .None
+        }
+        RomError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return .None
+        }
+        std.sys.IoError { path: failed, kind } => {
+            std.sys.Stdio.eprintln("io error: $failed")
+            let _ = kind
+            return .None
+        },
+    }
+    .Some(loaded)
+}
+
+priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Sdl } fails { CartError, RomError, std.sys.IoError, PaletteError, CheatError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("play"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom_opt = match parse_cli(args, ["--mute", "--no-rewind"], ["--scale", "--sram", "--load-state", "--save-state", "--rewind-seconds", "--controls", "--palette", "--cheat"], false) {
+        .Ok { rom } => rom,
+        .Bad => {
+            usage()
+            return 2
+        },
+    }
+    let settings = load_settings()
+    let scale = if has_flag(args, "--scale") {
+        let n = try {
+            parse_u64_arg(arg_value(args, "--scale"))?
+        } catch {
+            std.Malformed { at } => {
+                let _ = at
+                usage()
+                return 2
+            }
+            std.Overflow { } => {
+                usage()
+                return 2
+            },
+        }
+        if n < 1 || n > 16 {
+            std.sys.Stdio.eprintln("--scale must be between 1 and 16")
+            usage()
+            return 2
+        }
+        n.to_i32()
+    } else if settings.scale >= 1 && settings.scale <= 16 {
+        settings.scale.to_i32()
+    } else {
+        3
+    }
+    let mute = if has_flag(args, "--mute") { 1 } else if settings.mute == 1 { 1 } else { 0 }
+    let rewind_seconds = if has_flag(args, "--no-rewind") {
+        0
+    } else if has_flag(args, "--rewind-seconds") {
+        try {
+            parse_u64_arg(arg_value(args, "--rewind-seconds"))?
+        } catch {
+            std.Malformed { at } => {
+                let _ = at
+                usage()
+                return 2
+            }
+            std.Overflow { } => {
+                usage()
+                return 2
+            },
+        }
+    } else if settings.rewind_seconds >= 0 {
+        settings.rewind_seconds.to_u64()
+    } else {
+        10
+    }
+    if !has_flag(args, "--rewind-seconds") && !has_flag(args, "--no-rewind") {
+        settings.rewind_seconds = rewind_seconds.to_i64()
+    }
+    if !has_flag(args, "--scale") && settings.scale < 1 {
+        settings.scale = scale.to_i64()
+    }
+    settings.mute = mute.to_i64()
+    let palette = load_palette_opt(arg_value(args, "--palette"))?
+    let resumes_last = rom_opt is .None && !settings.last_rom.is_empty() && path_exists(settings.last_rom)
+    let loaded = rom_opt is .Some(_) || resumes_last
+    let rom = if rom_opt is .Some(p) { p } else if resumes_last { settings.last_rom.clone() } else { "" }
+    let m = if loaded {
+        load_rom(rom)?
+    } else {
+        Machine.power_on(Cart.empty())
+    }
+    if loaded {
+        apply_cheat_list(mut m, arg_value(args, "--cheat"))?
+        settings.last_rom = rom.clone()
+    }
+    let volume: i32 = if settings.volume >= 0 && settings.volume <= 100 { settings.volume.to_i32() } else { 100 }
+    settings.volume = volume.to_i64()
+    let sav = if loaded { sav_path_for(rom, arg_value(args, "--sram")) } else { "" }
+    let sav_disabled = false
+    if loaded {
+        let sav_ok = try {
+            load_battery(mut m, sav)?
+            true
+        } catch {
+            SavError { message } => {
+                std.sys.Stdio.eprintln(message)
+                false
+            }
+            std.sys.IoError { path: failed, kind } => {
+                std.sys.Stdio.eprintln("io error: $failed")
+                let _ = kind
+                false
+            },
+        }
+        sav_disabled = !sav_ok
+        if !sav_ok {
+            std.sys.Stdio.eprintln("warning: battery save rejected; .sav writes disabled for this session")
+        }
+        apply_load_state(mut m, arg_value(args, "--load-state"))?
+    }
+    m.apu.capture = true
+    let rewind = Rewind.for_seconds(rewind_seconds)
+    if Sdl.open(scale, mute) == 0 {
+        std.sys.Stdio.eprintln("could not open SDL window")
+        return 1
+    }
+    apply_binds(load_controls(arg_value(args, "--controls")))
+    if settings.aspect == 1 {
+        Sdl.set_aspect(1)
+    }
+    if settings.fullscreen == 1 {
+        Sdl.set_fullscreen(1)
+    }
+    let pending_slot: u8 = 0
+    let pending_left: u64 = 0
+    let slot: u8 = 1
+    let paused = false
+    let frame_ns: u64 = 16_639_267
+    let next = Sdl.ticks_ns()
+    let since_flush: u64 = 0
+    let flash = ""
+    let flash_left: u64 = 0
+    let z: u8 = 0
+    let pathbuf: Vec<u8> = Vec.filled(4096, z)
+    let last_title: Vec<u8> = []
+    while true {
+        let buttons: [u8; 2] = [0, 0]
+        let hot: [u8; 4] = [0, 0, 0, 0]
+        if Sdl.poll(mut buttons, mut hot) != 0 {
+            break
+        }
+        let dropped = Sdl.take_path(mut pathbuf[..])
+        if dropped > 0 {
+            let next_rom = path_from_bytes(pathbuf, dropped)
+            if try_load_play_rom(next_rom) is .Some(next_machine) {
+                let flushed_ok = if loaded { try_flush_battery(mut m, sav, sav_disabled) } else { true }
+                if !flushed_ok {
+                    flash = "Save flush failed"
+                    flash_left = 120
+                } else {
+                    next_machine.cart.cheats = m.cart.cheats.clone()
+                    m = next_machine
+                    rom = next_rom
+                    settings.last_rom = rom.clone()
+                    pending_slot = 0
+                    pending_left = 0
+                    loaded = true
+                    sav = sav_path_for(rom, "")
+                    let sav_ok = try {
+                        load_battery(mut m, sav)?
+                        true
+                    } catch {
+                        SavError { message } => {
+                            std.sys.Stdio.eprintln(message)
+                            false
+                        }
+                        std.sys.IoError { path, kind } => {
+                            std.sys.Stdio.eprintln("io error: $path")
+                            let _ = kind
+                            false
+                        },
+                    }
+                    // Never auto-flush over an existing .sav that failed validation or read.
+                    sav_disabled = !sav_ok
+                    if !sav_ok {
+                        flash = "Battery save rejected"
+                        flash_left = 120
+                    } else {
+                        flash = "Loaded ROM"
+                        flash_left = 90
+                    }
+                    rewind.clear()
+                    m.apu.capture = true
+                    paused = false
+                    since_flush = 0
+                    Sdl.clear_audio()
+                }
+            } else {
+                flash = "ROM load failed"
+                flash_left = 120
+            }
+        }
+        if hot[1] >= 1 && hot[1] <= 9 {
+            slot = hot[1]
+            pending_slot = 0
+            pending_left = 0
+        }
+        if (hot[2] & 1) != 0 {
+            settings.fullscreen = Sdl.fullscreen().to_i64()
+            flash = "Fullscreen"
+            flash_left = 90
+        }
+        if (hot[2] & 2) != 0 {
+            settings.aspect = Sdl.aspect_43().to_i64()
+            flash = if Sdl.aspect_43() != 0 { "4:3" } else { "1:1" }
+            flash_left = 90
+        }
+        if (hot[2] & 8) != 0 {
+            mute = if mute == 0 { 1 } else { 0 }
+            settings.mute = mute.to_i64()
+            Sdl.clear_audio()
+            flash = if mute != 0 { "Muted" } else { "Unmuted" }
+            flash_left = 90
+        }
+        if (hot[2] & 32) != 0 {
+            volume = if volume > 10 { volume - 10 } else { 0 }
+            settings.volume = volume.to_i64()
+            flash = "Vol ${volume}%"
+            flash_left = 90
+        }
+        if (hot[2] & 64) != 0 {
+            volume = if volume < 90 { volume + 10 } else { 100 }
+            settings.volume = volume.to_i64()
+            flash = "Vol ${volume}%"
+            flash_left = 90
+        }
+        let step_once = loaded && paused && (hot[2] & 16) != 0
+        if (hot[0] & 1) != 0 {
+            paused = !paused
+            Sdl.clear_audio()
+        }
+        if loaded && (hot[0] & 2) != 0 {
+            if !try_flush_battery(mut m, sav, sav_disabled) {
+                flash = "Flush failed"
+            } else {
+                flash = "Reset"
+            }
+            m.power_cycle()
+            rewind.clear()
+            m.apu.capture = true
+            Sdl.clear_audio()
+            flash_left = 90
+        }
+        if loaded && (hot[0] & 4) != 0 {
+            let path = slot_path(rom, slot)
+            if path_exists(path) && pending_slot != slot {
+                pending_slot = slot
+                pending_left = 180
+                flash = "Slot ${slot.to_u64()} occupied - F5 again to overwrite"
+                flash_left = 120
+            } else {
+                pending_slot = 0
+                pending_left = 0
+                let ok = try {
+                    write_bytes(path, m.save_state_file())?
+                    true
+                } catch {
+                    std.sys.IoError { path: failed, kind } => {
+                        std.sys.Stdio.eprintln("io error saving state: $failed")
+                        let _ = kind
+                        false
+                    },
+                }
+                flash = if ok { "Saved" } else { "Save failed" }
+                flash_left = 90
+            }
+        }
+        if loaded && (hot[0] & 8) != 0 {
+            let path = slot_path(rom, slot)
+            let present = path_exists(path)
+            let ok = try {
+                if present {
+                    let data = std.sys.Fs.read(path)?
+                    try {
+                        m.load_state_file(data)?
+                    } catch {
+                        StateError { message } => {
+                            std.sys.Stdio.eprintln(message)
+                            false
+                        },
+                    }
+                } else {
+                    false
+                }
+            } catch {
+                std.sys.IoError { path: failed, kind } => {
+                    std.sys.Stdio.eprintln("io error loading state: $failed")
+                    let _ = kind
+                    false
+                },
+            }
+            if ok {
+                rewind.clear()
+                m.apu.capture = true
+                Sdl.clear_audio()
+                flash = "Loaded"
+                flash_left = 90
+            } else {
+                flash = if present { "State corrupt or wrong ROM" } else { "Slot empty" }
+                flash_left = 90
+            }
+        }
+        if loaded && (hot[0] & 64) != 0 {
+            if sav_disabled {
+                flash = "Save disabled"
+            } else if try_flush_battery(mut m, sav, sav_disabled) {
+                flash = "Flushed .sav"
+            } else {
+                flash = "Flush failed"
+            }
+            flash_left = 90
+        }
+        let rewinding = loaded && (hot[0] & 32) != 0
+        let fast = loaded && (hot[0] & 128) != 0
+        if rewinding {
+            let _ = rewind.step_back(mut m)
+            m.apu.capture = true
+            Sdl.clear_audio()
+        } else if step_once {
+            m.set_buttons(1, buttons[0])
+            m.set_buttons(2, buttons[1])
+            m.run_one_frame()
+            rewind.note_frame(m)
+            flash = "Step"
+            flash_left = 60
+        } else if loaded && !paused {
+            let burst: u64 = if fast { 4 } else { 1 }
+            let n: u64 = 0
+            while n < burst {
+                m.set_buttons(1, buttons[0])
+                m.set_buttons(2, buttons[1])
+                m.run_one_frame()
+                rewind.note_frame(m)
+                since_flush += 1
+                if since_flush >= 300 {
+                    if !sav_disabled {
+                        if try_flush_battery(mut m, sav, sav_disabled) {
+                            flash = "Flushed .sav"
+                        } else {
+                            flash = "Flush failed"
+                        }
+                        flash_left = 90
+                    }
+                    since_flush = 0
+                }
+                n += 1
+            }
+        }
+        let rgb = if loaded { frame_rgb_with(m.ppu.fb, m.ppu.scanline_emph, palette) } else { black_frame() }
+        Sdl.present(rgb)
+        let samples = m.apu.take_samples()
+        if mute == 0 && loaded && !paused && !rewinding && !fast {
+            scale_samples(mut samples, volume)
+            Sdl.queue_audio(samples, samples.len().to_i32())
+        } else {
+            Sdl.clear_audio()
+        }
+        if loaded && (hot[0] & 16) != 0 {
+            let shot_ok = try {
+                write_bytes(screenshot_path()?, encode_png(rgb))?
+                true
+            } catch {
+                std.sys.IoError { path: failed, kind } => {
+                    std.sys.Stdio.eprintln("io error writing screenshot: $failed")
+                    let _ = kind
+                    false
+                },
+            }
+            flash = if shot_ok { "Screenshot saved" } else { "Screenshot failed" }
+            flash_left = 90
+        }
+        let shown = if flash_left > 0 { flash.clone() } else { "" }
+        let title = if loaded {
+            window_title(rom, slot, paused, rewinding, fast, mute != 0, m.cart.cheats.len() > 0, shown)
+        } else if !shown.is_empty() {
+            empty_title_flash(shown)
+        } else {
+            empty_title()
+        }
+        set_title_if_changed(title, mut last_title)
+        if flash_left > 0 {
+            flash_left -= 1
+        }
+        if pending_left > 0 {
+            pending_left -= 1
+            if pending_left == 0 {
+                pending_slot = 0
+            }
+        }
+        if fast {
+            next = Sdl.ticks_ns()
+        } else {
+            next += frame_ns
+            let now = Sdl.ticks_ns()
+            if now < next {
+                let ms = ((next - now) / 1_000_000).to_i32()
+                Sdl.delay_ms(ms)
+            } else {
+                next = now
+            }
+        }
+    }
+    let exit_code: u8 = 0
+    if loaded {
+        let save_state_path = arg_value(args, "--save-state")
+        if !save_state_path.is_empty() {
+            try {
+                write_save_state(m, save_state_path)?
+            } catch {
+                std.sys.IoError { path: failed, kind } => {
+                    std.sys.Stdio.eprintln("io error saving state: $failed")
+                    let _ = kind
+                    exit_code = 1
+                },
+            }
+        }
+        if !try_flush_battery(mut m, sav, sav_disabled) {
+            exit_code = 1
+        }
+    }
+    save_settings(settings)
+    Sdl.close()
+    exit_code
+}
+

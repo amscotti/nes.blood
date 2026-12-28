@@ -852,11 +852,6 @@ priv fn decode_state_file_versioned(data: [u8], rom_crc: u32) -> (u32, [u8]) fai
     (version, payload)
 }
 
-pub fn decode_state_file(data: [u8], rom_crc: u32) -> Vec<u8> fails { StateError } {
-    let (_, payload) = decode_state_file_versioned(data, rom_crc)?
-    payload.to_vec()
-}
-
 pub fn Machine.save_state_file(m: Machine) -> Vec<u8> {
     encode_state_file(m.cart.rom_crc, m.save_bytes())
 }

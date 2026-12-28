@@ -1,0 +1,49 @@
+namespace nes
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("nes.blood $APP_VERSION")
+    std.sys.Stdio.eprintln("usage: nes.blood play [ROM] [--scale N] [--mute] [--sram PATH] [--load-state PATH] [--save-state PATH] [--rewind-seconds N] [--no-rewind] [--controls PATH] [--palette PATH] [--cheat CODES]")
+    std.sys.Stdio.eprintln("       nes.blood run ROM --frames N [--input FILE] [--png FILE] [--wav FILE] [--sram PATH] [--load-state PATH] [--save-state PATH] [--palette PATH] [--cheat CODES]")
+    std.sys.Stdio.eprintln("       nes.blood info ROM")
+    std.sys.Stdio.eprintln("       nes.blood trace ROM --pc HEX --lines N")
+    std.sys.Stdio.eprintln("       nes.blood test ROM [--max-frames N]")
+    std.sys.Stdio.eprintln("       nes.blood text ROM --frames N [--input FILE] [--profile FILE] [--sram PATH]")
+    std.sys.Stdio.eprintln("       nes.blood mcp [ROM] [--window] [--profile FILE] [--palette PATH]")
+    std.sys.Stdio.eprintln("       nes.blood --help")
+    std.sys.Stdio.eprintln("ROM may be a .nes file or a .zip that contains a .nes entry.")
+}
+
+priv fn help_text(cmd: str) -> str {
+    if cmd == "play" {
+        return "nes.blood play [ROM] [--scale N] [--mute] [--sram PATH] [--load-state PATH] [--save-state PATH] [--rewind-seconds N] [--no-rewind] [--controls PATH] [--palette PATH] [--cheat CODES]\nOpen a window. ROM may be omitted; drop a .nes or .zip file, or press Ctrl+O. P pauses, . steps 1 frame while paused, R resets, M mutes, -/= adjusts volume, F5 saves, F7 or F9 loads, 1-9 and F1-F4 pick a slot, Backspace rewinds, Tab fast-forwards, F6 flushes battery RAM, F10 toggles 4:3, F11 or Alt+Enter toggles fullscreen, F12 writes a screenshot."
+    }
+    if cmd == "run" {
+        return "nes.blood run ROM --frames N [--input FILE] [--png FILE] [--wav FILE] [--sram PATH] [--load-state PATH] [--save-state PATH] [--palette PATH] [--cheat CODES]\nRun headless and print one JSON object. ROM may be a .nes file or a .zip. Flags may come before or after the ROM. --input frame numbers are counted from the start of this process: after --load-state, script frame 1 is the first frame executed after the load, not the saved frame number."
+    }
+    if cmd == "info" {
+        return "nes.blood info ROM\nInspect a .nes or .zip ROM header and print one JSON object."
+    }
+    if cmd == "trace" {
+        return "nes.blood trace ROM --pc HEX --lines N\nPrint nestest-format lines starting at PC."
+    }
+    if cmd == "test" {
+        return "nes.blood test ROM [--max-frames N]\nRun a Blargg test ROM that reports through $6000."
+    }
+    if cmd == "text" {
+        return "nes.blood text ROM --frames N [--input FILE] [--profile FILE] [--sram PATH]\nPrint the text observation after N frames."
+    }
+    if cmd == "mcp" {
+        return "nes.blood mcp [ROM] [--window] [--profile FILE] [--palette PATH]\nSpeak MCP on stdio. Time moves only when a tool asks."
+    }
+    "nes.blood $APP_VERSION — nes.blood play|run|info|trace|test|text|mcp\nROM paths may be .nes or .zip. Flags may appear before or after the ROM path. Use nes.blood <command> --help for one command."
+}
+
+priv fn wants_help(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--help" || a == "-h" {
+            return true
+        }
+    }
+    false
+}
+

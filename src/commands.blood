@@ -1,0 +1,446 @@
+namespace nes
+
+priv enum CliResult {
+    Bad,
+    Ok { rom: Option<str> },
+}
+
+@derive(std.Json)
+
+priv struct RunReport {
+    frames: u64
+    cpu_cycles: u64
+    frame_crc32: str
+    ram_crc32: str
+    elapsed_ns: u64
+}
+
+@derive(std.Json)
+
+priv struct TestReport {
+    status: Option<u8>
+    passed: bool
+    text: str
+    frames: u64
+}
+
+@derive(std.Json)
+
+priv struct InfoReport {
+    format: str
+    mapper: u16
+    mapper_name: str
+    submapper: u8
+    prg_bytes: u64
+    chr_bytes: u64
+    chr_ram: bool
+    prg_ram_bytes: u64
+    mirror: str
+    battery: bool
+    trainer: bool
+    rom_crc32: str
+}
+
+priv fn load_palette_opt(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, PaletteError } {
+    if path.is_empty() {
+        return default_palette()
+    }
+    let bytes = std.sys.Fs.read(path)?
+    parse_palette(bytes)?
+}
+
+priv fn apply_cheat_list(mut m: Machine, spec: str) fails { CheatError } {
+    if spec.trim().is_empty() {
+        return
+    }
+    for part in std.text.split(spec, ",") {
+        let code = part.trim()
+        if code.is_empty() {
+            continue
+        }
+        m.cart.cheats.push(decode_game_genie(code)?)
+    }
+}
+
+priv fn mirror_label(mirror: Mirror) -> str {
+    match mirror {
+        .Horizontal => "horizontal",
+        .Vertical => "vertical",
+        .Single0 => "single0",
+        .Single1 => "single1",
+        .Four => "four",
+    }
+}
+
+priv fn load_rom(path: str) -> Machine needs { std.sys.Fs } fails { CartError, RomError, std.sys.IoError } {
+    let bytes = read_rom_bytes(path)?
+    let cart = Cart.load(bytes)?
+    Machine.power_on(move cart)
+}
+
+priv fn arg_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn known_flag(flag: str, allowed: Vec<str>) -> bool {
+    for a in allowed {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cli(args: Vec<str>, switches: Vec<str>, valued: Vec<str>, rom_required: bool) -> CliResult {
+    let rom: Option<str> = .None
+    let seen_valued: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            i += 1
+        } else if known_flag(a, switches) {
+            i += 1
+        } else if known_flag(a, valued) {
+            if known_flag(a, seen_valued) {
+                return .Bad
+            }
+            if i + 1 >= args.len() || std.text.starts_with(args[i + 1], "-") {
+                return .Bad
+            }
+            seen_valued.push(a.clone())
+            i += 2
+        } else if std.text.starts_with(a, "-") {
+            return .Bad
+        } else if rom is .None {
+            rom = .Some(a.clone())
+            i += 1
+        } else {
+            return .Bad
+        }
+    }
+    if rom_required && (rom is .None) {
+        return .Bad
+    }
+    .Ok { rom }
+}
+
+priv fn parse_u64_arg(text: str) -> u64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(text)?
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.bytes.Bytes.from_vec(bytes).into_str_lossy()
+}
+
+priv fn load_spans(path: str) -> Vec<InputSpan> needs { std.sys.Fs } fails { std.sys.IoError, InputError } {
+    if path.is_empty() {
+        return []
+    }
+    parse_input(read_text(path)?)?
+}
+
+priv fn load_prof(path: str) -> Profile needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    if path.is_empty() {
+        return Profile.empty()
+    }
+    load_profile(read_text(path)?)?
+}
+
+priv fn cmd_trace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CartError, RomError, std.sys.IoError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("trace"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom = match parse_cli(args, [], ["--pc", "--lines"], true) {
+        .Ok { rom: .Some(p) } => p,
+        .Ok { rom: .None } | .Bad => {
+            usage()
+            return 2
+        },
+    }
+    if arg_value(args, "--pc").is_empty() || arg_value(args, "--lines").is_empty() {
+        usage()
+        return 2
+    }
+    let pc = try {
+        parse_hex_u16(arg_value(args, "--pc"))?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            usage()
+            return 2
+        },
+    }
+    let lines = try {
+        parse_u64_arg(arg_value(args, "--lines"))?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            usage()
+            return 2
+        }
+        std.Overflow { } => {
+            usage()
+            return 2
+        },
+    }
+    let m = load_rom(rom)?
+    m.cpu.pc = pc
+    let i: u64 = 0
+    while i < lines {
+        let line = trace_line(m)
+        line.push("\n")
+        std.sys.Stdio.write_out(line)?
+        m.step()
+        i += 1
+    }
+    0
+}
+
+priv fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CartError, RomError, std.sys.IoError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("info"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom = match parse_cli(args, [], [], true) {
+        .Ok { rom: .Some(p) } => p,
+        .Ok { rom: .None } | .Bad => {
+            usage()
+            return 2
+        },
+    }
+    let bytes = read_rom_bytes(rom)?
+    let cart = Cart.load(bytes)?
+    let nes2 = (bytes[7] & 0x0C) == 0x08
+    let trainer = (bytes[6] & 0x04) != 0
+    let report = InfoReport {
+        format: if nes2 { "NES 2.0" } else { "iNES" },
+        mapper: cart.mapper,
+        mapper_name: mapper_name(cart.mapper),
+        submapper: cart.submapper,
+        prg_bytes: cart.prg.len(),
+        chr_bytes: if cart.chr_ram { 0 } else { cart.chr.len() },
+        chr_ram: cart.chr_ram,
+        prg_ram_bytes: cart.prg_ram.len(),
+        mirror: mirror_label(cart.mirror),
+        battery: cart.battery,
+        trainer,
+        rom_crc32: hex32(cart.rom_crc),
+    }
+    write_json_line(std.json.encode(report))?
+    0
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CartError, RomError, std.sys.IoError, SavError, PaletteError, CheatError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("run"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom = match parse_cli(args, [], ["--frames", "--input", "--png", "--wav", "--sram", "--load-state", "--save-state", "--palette", "--cheat"], true) {
+        .Ok { rom: .Some(p) } => p,
+        .Ok { rom: .None } | .Bad => {
+            usage()
+            return 2
+        },
+    }
+    if arg_value(args, "--frames").is_empty() {
+        usage()
+        return 2
+    }
+    let frames = try {
+        parse_u64_arg(arg_value(args, "--frames"))?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            usage()
+            return 2
+        }
+        std.Overflow { } => {
+            usage()
+            return 2
+        },
+    }
+    let spans = try {
+        load_spans(arg_value(args, "--input"))?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        InputError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        },
+    }
+    let palette = load_palette_opt(arg_value(args, "--palette"))?
+    let m = load_rom(rom)?
+    apply_cheat_list(mut m, arg_value(args, "--cheat"))?
+    let sav = sav_path_for(rom, arg_value(args, "--sram"))
+    load_battery(mut m, sav)?
+    apply_load_state(mut m, arg_value(args, "--load-state"))?
+    let wav = arg_value(args, "--wav")
+    m.apu.capture = !wav.is_empty()
+    let samples: Vec<i16> = []
+    let t0 = std.sys.Clock.now()
+    let f: u64 = 1
+    while f <= frames {
+        m.apply_input(spans, f)
+        m.run_one_frame()
+        if m.apu.capture {
+            let got = m.apu.take_samples()
+            samples.append_copy(got)
+        }
+        f += 1
+    }
+    let t1 = std.sys.Clock.now()
+    let png = arg_value(args, "--png")
+    if !png.is_empty() {
+        write_bytes(png, encode_png(frame_rgb_with(m.ppu.fb, m.ppu.scanline_emph, palette)))?
+    }
+    if !wav.is_empty() {
+        write_bytes(wav, encode_wav(samples))?
+    }
+    write_save_state(m, arg_value(args, "--save-state"))?
+    flush_battery(mut m, sav)?
+    let report = RunReport {
+        frames,
+        cpu_cycles: m.cpu.cycles,
+        frame_crc32: hex32(m.frame_crc()),
+        ram_crc32: hex32(m.ram_crc()),
+        elapsed_ns: t1 - t0,
+    }
+    write_json_line(std.json.encode(report))?
+    0
+}
+
+priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CartError, RomError, std.sys.IoError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("test"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom = match parse_cli(args, [], ["--max-frames"], true) {
+        .Ok { rom: .Some(p) } => p,
+        .Ok { rom: .None } | .Bad => {
+            usage()
+            return 2
+        },
+    }
+    let max_frames = if has_flag(args, "--max-frames") {
+        try {
+            parse_u64_arg(arg_value(args, "--max-frames"))?
+        } catch {
+            std.Malformed { at } => {
+                let _ = at
+                usage()
+                return 2
+            }
+            std.Overflow { } => {
+                usage()
+                return 2
+            },
+        }
+    } else {
+        3600
+    }
+    let m = load_rom(rom)?
+    let frames: u64 = 0
+    let status: Option<u8> = .None
+    while frames < max_frames {
+        m.run_one_frame()
+        frames += 1
+        if blargg_ready(m) {
+            let st = m.cart.cpu_read(0x6000) ?? 0xFF
+            if st == 0x81 {
+                m.reset()
+            } else if st < 0x80 {
+                status = .Some(st)
+                break
+            }
+        }
+    }
+    let passed = if status is .Some(st) { st == 0 } else { false }
+    let report = TestReport {
+        status,
+        passed,
+        text: blargg_text(m),
+        frames,
+    }
+    write_json_line(std.json.encode(report))?
+    0
+}
+
+priv fn cmd_text(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CartError, RomError, std.sys.IoError, std.json.Bad, std.Malformed, SavError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(help_text("text"))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    let rom = match parse_cli(args, [], ["--frames", "--input", "--profile", "--sram"], true) {
+        .Ok { rom: .Some(p) } => p,
+        .Ok { rom: .None } | .Bad => {
+            usage()
+            return 2
+        },
+    }
+    if arg_value(args, "--frames").is_empty() {
+        usage()
+        return 2
+    }
+    let frames = try {
+        parse_u64_arg(arg_value(args, "--frames"))?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            usage()
+            return 2
+        }
+        std.Overflow { } => {
+            usage()
+            return 2
+        },
+    }
+    let spans = try {
+        load_spans(arg_value(args, "--input"))?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        InputError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        },
+    }
+    let profile = load_prof(arg_value(args, "--profile"))?
+    let m = load_rom(rom)?
+    let sav = sav_path_for(rom, arg_value(args, "--sram"))
+    load_battery(mut m, sav)?
+    let f: u64 = 1
+    while f <= frames {
+        m.apply_input(spans, f)
+        m.run_one_frame()
+        f += 1
+    }
+    flush_battery(mut m, sav)?
+    let out = text_observation(m, profile)
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+

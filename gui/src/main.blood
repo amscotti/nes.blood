@@ -153,7 +153,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         chip_on: v.style(ui.Style { bg: .Some(accent), radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(on_accent) }),
         chip_off: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05)), radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(t.muted), border: .Some(t.border), border_w: 1.0 }),
     }
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 24.0, top: 44.0, right: 20.0, bottom: 20.0, specified: true } })
     v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, Msg.PauseToggle)
@@ -181,20 +181,25 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("header_status", base_name(s.rom_path), styles.muted)
             }
         }
+        let vp = v.vp()
+        let avail_h = if vp.h - 180.0 < 240.0 { 240.0 } else { vp.h - 180.0 }
+        let img_h = avail_h
+        let img_w = img_h * 256.0 / 240.0
+        let stage_w = img_w + 20.0
         v.row("main", ui.Box { gap: 16.0, h: .Fill }) { mut v =>
-            v.col("screen", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("screen", ui.Box { w: .Fixed { pt: stage_w }, gap: 10.0 }) { mut v =>
                 v.col("bezel", ui.Box { style: styles.bezel, align: .Center }) { mut v =>
                     if s.loaded {
-                        v.image("view", ui.Size { w: 600.0, h: 563.0 }, s.live)
+                        v.image("view", ui.Size { w: img_w, h: img_h }, s.live)
                     } else {
-                        v.col("empty", ui.Box { w: .Fixed { pt: 600.0 }, h: .Fixed { pt: 563.0 }, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                        v.col("empty", ui.Box { w: .Fixed { pt: img_w }, h: .Fixed { pt: img_h }, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
                             v.text("empty_title", "No ROM loaded", styles.title)
                             v.text("empty_hint", "Open a .nes file to start playing.", styles.muted)
                             v.button_styled("empty_open", "Open ROM...", styles.primary, Msg.Browse)
                         }
                     }
                 }
-                v.row("transport", ui.Box { gap: 8.0, w: .Fixed { pt: 620.0 } }) { mut v =>
+                v.row("transport", ui.Box { gap: 8.0, w: .Fixed { pt: stage_w } }) { mut v =>
                     v.button_styled("pause", if s.paused { "Resume" } else { "Pause" }, styles.secondary, Msg.PauseToggle)
                     v.button_styled("reset", "Reset", styles.secondary, Msg.Reset)
                     v.spacer("transport_sp", .Fill, .Fixed { pt: 1.0 })

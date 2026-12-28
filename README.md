@@ -173,6 +173,8 @@ Time advances only when a tool asks. JSON-RPC notifications without an `id` are 
 
 `./dev bench [FRAMES]` (default 10000) runs each game in `kit/roms/games/` headless and prints frames per second plus `cpu_cycles` and the frame/RAM CRC-32s, so speed and determinism are comparable across machines and releases. It skips cleanly when the fetched ROMs are absent. `RESULTS.md` records the last full verification.
 
+The unit suite also carries seeded property tests (save-state round-trip and continuation equivalence, corrupted-state loader robustness, input-parser totality and span round-trip, rewind ring invariants) and a `pkg/verify` model-conformance proof of the rewind ring against an abstract model. Run them with `./dev test`; `blood test --fuzz <seconds>` and `--replay <token>` drive the tape-based searches VM-side when investigating failures.
+
 ## CI
 
 GitHub Actions installs Blood 0.0.23 from the verified release archives above, installs or builds SDL3, then runs `./dev lint`, `./dev check`, `./dev build`, `./dev test`, `./dev test-roms`, and `./dev bench 120`. Tag builds named `v*` assert the tag matches `package.blood`, then upload Linux and macOS archives (with `CHANGELOG.md` as the release notes). `tools/package-release.sh` bundles the SDL3 library and its license next to the binary (macOS: `libSDL3.0.dylib` with an `@loader_path` reference, ad-hoc re-signed; Linux: `libSDL3.so.0` with a `$ORIGIN` rpath via `patchelf`), smoke-tests the packaged binary on a generated ROM, and writes a deterministic, checksummed archive — so release downloads run without a system SDL3 install.

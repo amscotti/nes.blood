@@ -6,6 +6,9 @@ Package {
     deps: [
         Dep { name: "nes_core", source: .Path { path: "core" } }
     ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
     ffi: Ffi {
         symbols: ["nes_sdl_*"]
         linux: Link {

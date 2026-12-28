@@ -1001,3 +1001,418 @@ test "ppu colour emphasis attenuates rgb without changing frame crc" {
     assert m1.frame_crc() == m2.frame_crc()
     assert m2.ppu.scanline_emph[1] == 7
 }
+
+@overflow(wrap)
+priv fn next_rand(x: u64) -> (u64, u64) {
+    let nx = x * 6364136223846793005 + 1442695040888963407
+    (nx, nx >> 33)
+}
+
+test "seeded save state roundtrip and continuation match" (seed: u64) {
+    let rng: u64 = seed.wrapping_add(1)
+    let m = Machine.power_on(Cart.load(nrom())?)
+    m.apu.capture = false
+    let (rng1, v0) = next_rand(rng)
+    let frames = 1 + v0 % 120
+    let st: u64 = rng1
+    let i: u64 = 0
+    while i < frames {
+        let (next_st, v) = next_rand(st)
+        st = next_st
+        m.set_buttons(1, (v % 256).to_u8())
+        m.run_one_frame()
+        i += 1
+    }
+    let bytes = m.save_bytes()
+    let restored = Machine.power_on(Cart.load(nrom())?)
+    assert restored.try_load_bytes(bytes.clone())
+    assert restored.save_bytes() == bytes
+    assert restored.ppu.frame == m.ppu.frame
+    assert restored.cpu.cycles == m.cpu.cycles
+    m.set_buttons(1, 0xA5)
+    restored.set_buttons(1, 0xA5)
+    let j: u64 = 0
+    while j < 30 {
+        m.run_one_frame()
+        restored.run_one_frame()
+        j += 1
+    }
+    assert restored.save_bytes() == m.save_bytes()
+}
+
+test "seeded corrupted save bytes never trap and reject unchanged" (seed: u64) {
+    let base = Machine.power_on(Cart.load(nrom())?)
+    base.apu.capture = false
+    let bi: u64 = 0
+    while bi < 5 {
+        base.run_one_frame()
+        bi += 1
+    }
+    let base_bytes = base.save_bytes()
+    let dst = Machine.power_on(Cart.load(nrom())?)
+    dst.run_one_frame()
+    let before = dst.save_bytes()
+    let mutated = base_bytes.clone()
+    let st: u64 = seed.wrapping_add(0x5eed)
+    let (s1, nv) = next_rand(st)
+    st = s1
+    let nmut = 1 + nv % 8
+    let k: u64 = 0
+    while k < nmut {
+        let (s2, p) = next_rand(st)
+        st = s2
+        let (s3, x) = next_rand(st)
+        st = s3
+        let pos = p % mutated.len()
+        mutated[pos] = mutated[pos] ^ (1 + x % 255).to_u8()
+        k += 1
+    }
+    let accepted = dst.try_load_bytes(mutated)
+    if accepted {
+        dst.run_one_frame()
+        dst.run_one_frame()
+        assert dst.try_load_bytes(dst.save_bytes())
+    } else {
+        assert dst.save_bytes() == before
+    }
+}
+
+priv fn bits_to_text(bits: u8) -> str {
+    let names: [str; 8] = ["A", "B", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"]
+    let out = std.bytes.Bytes.with_capacity(32)
+    let first = true
+    let i: u64 = 0
+    while i < 8 {
+        if (bits >> i.to_u8()) & 1 == 1 {
+            if !first {
+                out.push_byte('+')
+            }
+            first = false
+            out.push_str(names[i])
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+test "seeded generated input spans roundtrip through buttons_at" (seed: u64) {
+    let spans: Vec<InputSpan> = []
+    let text = std.bytes.Bytes.with_capacity(256)
+    let st: u64 = seed.wrapping_mul(0x2545F4914F6CDD1D) + 97
+    let (s1, v0) = next_rand(st)
+    st = s1
+    let count = 1 + v0 % 4
+    let c: u64 = 0
+    while c < count {
+        let (s2, v1) = next_rand(st)
+        st = s2
+        let (s3, v2) = next_rand(st)
+        st = s3
+        let (s4, v3) = next_rand(st)
+        st = s4
+        let start = 1 + v1 % 200
+        let end = start + v2 % 40
+        let bits = (1 + v3 % 255).to_u8()
+        let player: u8 = if v1 % 3 == 0 { 2 } else { 1 }
+        spans.push(InputSpan { start, end, player, buttons: bits })
+        text.push_u64(start)
+        text.push_byte('-')
+        text.push_u64(end)
+        text.push_byte(' ')
+        if player == 2 {
+            text.push_str("P2:")
+        }
+        text.push_str(bits_to_text(bits))
+        text.push_byte('\n')
+        c += 1
+    }
+    let parsed = parse_input(text.into_str_lossy())?
+    assert parsed.len() == spans.len()
+    let f: u64 = 1
+    while f < 240 {
+        assert buttons_at(parsed, f, 1) == buttons_at(spans, f, 1)
+        assert buttons_at(parsed, f, 2) == buttons_at(spans, f, 2)
+        f += 7
+    }
+}
+
+test "seeded input parser never traps on random text" (seed: u64) {
+    let alpha = std.bytes.of_str("0123456789-+ABSTARTUPDOWNLEFTRIGHTP2: \n\"")
+    let bytes: Vec<u8> = []
+    let st: u64 = seed.wrapping_add(12345)
+    let (s1, v0) = next_rand(st)
+    st = s1
+    let len = v0 % 96
+    let i: u64 = 0
+    while i < len {
+        let (s2, v) = next_rand(st)
+        st = s2
+        bytes.push(alpha[v % alpha.len()])
+        i += 1
+    }
+    let text = std.bytes.Bytes.from_vec(bytes).into_str_lossy()
+    let parsed_ok = try {
+        parse_input(text)?
+        true
+    } catch {
+        InputError { message } => {
+            let _ = message
+            false
+        },
+    }
+    let _ = parsed_ok
+    assert true
+}
+
+test "seeded rewind sequences keep ring invariants" (seed: u64) {
+    let m = Machine.power_on(Cart.load(nrom())?)
+    m.apu.capture = false
+    let rw = Rewind.for_seconds(1)
+    rw.max = 4
+    rw.slots = [[], [], [], []]
+    let st: u64 = seed.wrapping_add(777)
+    let i: u64 = 0
+    while i < 60 {
+        let (s1, v) = next_rand(st)
+        st = s1
+        let op = v % 3
+        if op == 0 {
+            m.run_one_frame()
+            rw.note_frame(m)
+        } else if op == 1 {
+            let before_frame = m.ppu.frame
+            let before_count = rw.count
+            let before_head = rw.head
+            if rw.step_back(mut m) {
+                assert m.ppu.frame <= before_frame
+            } else {
+                assert m.ppu.frame == before_frame
+                assert rw.count == before_count
+                assert rw.head == before_head
+            }
+        } else {
+            let before_frame = m.ppu.frame
+            let moved = rw.frames_back(mut m, 1 + v % 9)
+            assert moved % 2 == 0
+            if moved == 0 {
+                assert m.ppu.frame == before_frame
+            }
+        }
+        assert rw.count <= rw.max
+        i += 1
+    }
+}
+
+test "verify property corrupted save bytes never trap" {
+    let template = Machine.power_on(Cart.load(nrom())?)
+    template.apu.capture = false
+    let bi: u64 = 0
+    while bi < 5 {
+        template.run_one_frame()
+        bi += 1
+    }
+    let base_bytes = template.save_bytes()
+    let before = template.save_bytes()
+    verify.property(seed: 494, trials: 200) { mut t =>
+        let mutated = base_bytes.clone()
+        let nmut = 1 + t.pick(8)
+        let k: u64 = 0
+        while k < nmut {
+            let pos = t.pick(mutated.len())
+            let x = t.pick(255)
+            mutated[pos] = mutated[pos] ^ (x + 1).to_u8()
+            k += 1
+        }
+        let dst = template.clone()
+        let accepted = dst.try_load_bytes(mutated)
+        if accepted {
+            dst.run_one_frame()
+            dst.run_one_frame()
+            dst.try_load_bytes(dst.save_bytes())
+        } else {
+            dst.save_bytes() == before
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RwAction {
+    Note
+    StepBack
+    FramesBack
+    Sync
+}
+
+@derive(Eq, Hash)
+pub struct RwState {
+    pub frame: u64
+    pub snaps: Vec<u64>
+    pub since: u64
+    pub tip_live: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RwModel {
+    pub cap: u64
+}
+
+priv fn rw_model_step_back(s: RwState) -> Option<RwState> {
+    let st = s.clone()
+    if st.snaps.is_empty() {
+        return .None
+    }
+    if st.tip_live && st.frame == st.snaps[st.snaps.len() - 1] {
+        if st.snaps.len() < 2 {
+            return .None
+        }
+        st.snaps.truncate(st.snaps.len() - 1)
+        st.tip_live = false
+    }
+    if st.snaps.is_empty() {
+        return .None
+    }
+    st.since = 0
+    st.frame = st.snaps[st.snaps.len() - 1]
+    st.tip_live = true
+    .Some(st)
+}
+
+impl verify.Model<RwState, RwAction> for RwModel {
+    fn init(m: RwModel, mut out: Vec<RwState>) {
+        out.push(RwState { frame: 0, snaps: [], since: 0, tip_live: false })
+    }
+    fn actions(m: RwModel, s: RwState, mut out: Vec<RwAction>) {
+        if s.frame < 12 {
+            out.push(RwAction.Note)
+        }
+        out.push(RwAction.StepBack)
+        out.push(RwAction.FramesBack)
+        out.push(RwAction.Sync)
+    }
+    fn step(m: RwModel, s: RwState, a: RwAction) -> Option<RwState> {
+        let st = s.clone()
+        match a {
+            .Note => {
+                st.frame += 1
+                st.since += 1
+                if st.since < 2 {
+                    st.tip_live = false
+                } else {
+                    st.since = 0
+                    st.snaps.push(st.frame)
+                    if st.snaps.len() > m.cap {
+                        st.snaps = st.snaps[1..].to_vec()
+                    }
+                    st.tip_live = true
+                }
+                .Some(st)
+            },
+            .StepBack => rw_model_step_back(st),
+            .FramesBack => {
+                let result: Option<RwState> = .Some(st)
+                let moved: u64 = 0
+                while moved < 2 {
+                    if result is .Some(cur_state) {
+                        match rw_model_step_back(cur_state) {
+                            .Some(next) => {
+                                result = .Some(next)
+                                moved += 1
+                            },
+                            .None => break,
+                        }
+                    } else {
+                        break
+                    }
+                }
+                result
+            },
+            .Sync => {
+                if !st.snaps.is_empty() && st.since == 0 {
+                    let last = st.snaps.len() - 1
+                    st.snaps[last] = st.frame
+                    st.tip_live = true
+                }
+                .Some(st)
+            },
+        }
+    }
+}
+
+impl verify.Named<RwAction> for RwModel {
+    fn action_name(m: RwModel, a: RwAction) -> str {
+        match a {
+            .Note => "note",
+            .StepBack => "step_back",
+            .FramesBack => "frames_back",
+            .Sync => "sync",
+        }
+    }
+}
+
+pub struct RwSut {
+    pub machine: Machine
+    pub rw: Rewind
+}
+
+priv fn fresh_rw_sut() -> RwSut {
+    let rw = Rewind.for_seconds(1)
+    rw.max = 3
+    rw.slots = [[], [], []]
+    RwSut { machine: Machine.power_on(Cart.empty()), rw }
+}
+
+impl verify.Sut<RwState, RwAction> for RwSut {
+    fn reset(mut sut: RwSut) {
+        let fresh = fresh_rw_sut()
+        sut.machine = fresh.machine
+        sut.rw = fresh.rw
+    }
+    fn apply(mut sut: RwSut, a: RwAction) fails { verify.Refused } {
+        match a {
+            .Note => {
+                sut.machine.run_one_frame()
+                sut.rw.note_frame(sut.machine)
+            },
+            .StepBack => {
+                if !sut.rw.step_back(mut sut.machine) {
+                    fail verify.Refused {}
+                }
+            },
+            .FramesBack => {
+                let _ = sut.rw.frames_back(mut sut.machine, 4)
+            },
+            .Sync => {
+                sut.rw.sync_tip(sut.machine)
+            },
+        }
+    }
+    fn observe(sut: RwSut) -> RwState {
+        let snaps: Vec<u64> = []
+        if sut.rw.count > 0 && sut.rw.max > 0 {
+            let scratch = sut.machine.clone()
+            let start = (sut.rw.head + sut.rw.max - sut.rw.count) % sut.rw.max
+            let k: u64 = 0
+            while k < sut.rw.count {
+                let idx = (start + k) % sut.rw.max
+                if scratch.try_load_bytes(sut.rw.slots[idx].clone()) {
+                    snaps.push(scratch.ppu.frame)
+                } else {
+                    snaps.push(0)
+                }
+                k += 1
+            }
+        }
+        RwState { frame: sut.machine.ppu.frame, snaps, since: sut.rw.since, tip_live: sut.rw.tip_live }
+    }
+}
+
+test "rewind ring conforms to model" {
+    // Exhaustive over the finite space (Note is only legal below frame
+    // 12 in the model), so conformance can return a Proved verdict.
+    let sp = verify.spec(RwModel { cap: 3 })
+    let explored = sp.try_explore(verify.ExploreOptions { max_states: .Some(20000) })
+    explored.verdict.assert_proved()
+    let sut = fresh_rw_sut()
+    let proof = sp.try_conform(explored.space, mut sut, verify.ConformOptions {})
+    proof.assert_proved()
+}

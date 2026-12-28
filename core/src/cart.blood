@@ -734,7 +734,6 @@ pub fn Cart.ppu_a12(mut cart: Cart, addr: u16) {
             let a12_low_cycles = al0
             let a12 = (addr & 0x1000) != 0
             if a12 && !prev_a12 && a12_low_cycles >= 3 {
-                let prev_counter = irq_counter
                 let reloaded = irq_counter == 0 || irq_reload
                 if reloaded {
                     irq_counter = irq_latch
@@ -743,7 +742,7 @@ pub fn Cart.ppu_a12(mut cart: Cart, addr: u16) {
                     irq_counter -= 1
                 }
                 let trigger = if rev_a {
-                    irq_counter == 0 && (!reloaded || (ir0 && prev_counter != 0))
+                    irq_counter == 0 && (!reloaded || ir0)
                 } else {
                     irq_counter == 0
                 }

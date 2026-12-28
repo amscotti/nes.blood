@@ -11,7 +11,7 @@ Ubuntu 24.04 (arm64) container for the Linux build/package flow.
 | Property tests (`pkg/verify` + seeded) | save-state round-trip/continuation, corrupted-state loader robustness (200 trials), input-parser totality + span round-trip, rewind invariants |
 | Model conformance (`pkg/verify`) | rewind ring vs abstract model: exhaustive `Proved` verdict over the finite frame<12 state space (Note/StepBack/FramesBack/Sync) |
 | `./dev test-roms` | nestest exact (8,991 lines); instr_test-v5 16/16; instr_timing 2/2; ppu_vbl_nmi 10/10; oam_read pass; sprite_hit 11/11; apu_test 8/8; mmc3_test_2 1–5 pass |
-| `mmc3_test_2/6-MMC3_alt` | fails as expected under the default Rev B chip; NES 2.0 submapper 4.1 enables Rev A |
+| `mmc3_test_2/6-MMC3_alt` | passes with its header patched to NES 2.0 submapper 4.1 (MMC3A Rev A) in the suite; fails #2 as expected under its default Rev B header |
 | Bundled ROM-free games (2048, chase, nova, rainfall, thwaite) | boot and run headless; deterministic `cpu_cycles`/`frame_crc32` across reruns |
 | `./dev bench 10000` | roughly 465–604 fps headless on Apple silicon (pure emulation, no rendering) |
 | Release packaging (macOS) | bundled `libSDL3.0.dylib` loads via `@loader_path`; extracted archive runs a ROM |

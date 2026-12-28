@@ -206,7 +206,7 @@ GitHub Actions installs Blood 0.0.23 from the verified release archives above, i
 
 ## Known gaps
 
-- `mmc3_test_2` tests 1, 2, 3, 4, and 5 pass. Test 6 (`6-MMC3_alt`, MMC3A Rev A behavior) fails under the default Rev B chip as expected; NES 2.0 submapper 4.1 enables Rev A behavior.
+- `mmc3_test_2` tests 1–5 pass. Test 6 (`6-MMC3_alt`) passes too when its header is patched to NES 2.0 submapper 4.1 (MMC3A Rev A behavior, as the suite does); under its shipped default Rev B header it fails as expected.
 - Sprite evaluation is done at dot 257 rather than across dots 65 through 256. The sprite-hit ROMs still pass.
 - MMC1 maps the 8 KiB CPU window at `$6000-$7FFF` onto the start of PRG-RAM. Larger NES 2.0 NVRAM is stored and saved, and the upper banks are not selected by a separate RAM bank register.
 - Mappers 9, 10, 11, 66, 71, SUROM, and MMC3A are covered by synthetic unit tests but not yet by external hardware test ROM suites; treat those as less validated than mappers 0–4.

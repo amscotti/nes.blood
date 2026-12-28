@@ -75,15 +75,22 @@ for rom in "$ROMS"/sprite_hit_tests_2005.10.05/*.nes; do
 done
 
 echo "== mmc3 required =="
-for n in 1-clocking 2-details 5-MMC3; do
+for n in 1-clocking 2-details 3-A12_clocking 4-scanline_timing 5-MMC3; do
   run_test "$ROMS/mmc3_test_2/rom_singles/${n}.nes" "$n"
 done
 
-echo "== mmc3 report only =="
-for n in 3-A12_clocking 4-scanline_timing 6-MMC3_alt; do
-  out="$("$NES" test "$ROMS/mmc3_test_2/rom_singles/${n}.nes" --max-frames 3600)"
-  echo "REPORT $n $out"
-done
+echo "== mmc3 alt (Rev A via NES 2.0 submapper 4.1 header patch) =="
+python3 - "$ROMS/mmc3_test_2/rom_singles/6-MMC3_alt.nes" <<'PY'
+import sys
+src, dst = sys.argv[1], "/tmp/nes-mmc3_alt_reva.nes"
+b = bytearray(open(src, "rb").read())
+b[7] |= 0x08          # NES 2.0 identifier
+b[8] = (b[8] & 0x0F) | 0x10  # submapper 1 = MMC3A (Rev A)
+open(dst, "wb").write(b)
+PY
+run_test "/tmp/nes-mmc3_alt_reva.nes" "6-MMC3_alt_reva"
+out="$("$NES" test "$ROMS/mmc3_test_2/rom_singles/6-MMC3_alt.nes" --max-frames 3600)"
+echo "REPORT 6-MMC3_alt (default Rev B header, expected to fail) $out"
 
 echo "== apu =="
 for rom in "$ROMS"/apu_test/rom_singles/*.nes; do

@@ -1350,7 +1350,8 @@ test "mmc3a submapper 4.1 differs from rev b on zero reload" {
     cb.ppu_a12(0x1000)
     assert cb.irq()
 
-    // Rev A (submapper 4.1) does NOT fire when reloading 0->0 from counter==0.
+    // Rev A (submapper 4.1) DOES fire when the reload flag reloads 0->0,
+    // but NOT when natural zero (counter already 0, flag clear) reloads 0->0.
     let rom_a = blank_ines(2, 1, 0x40, 0x08)
     rom_a[8] = 0x10
     let ca = Cart.load(rom_a)?
@@ -1358,6 +1359,11 @@ test "mmc3a submapper 4.1 differs from rev b on zero reload" {
     ca.cpu_write(0xC000, 0, 1)
     ca.cpu_write(0xC001, 0, 2)
     ca.cpu_write(0xE001, 0, 3)
+    for _ in 0u8..3 { ca.ppu_a12(0x0000) }
+    ca.ppu_a12(0x1000)
+    assert ca.irq()
+    ca.cpu_write(0xE000, 0, 4)
+    ca.cpu_write(0xE001, 0, 5)
     for _ in 0u8..3 { ca.ppu_a12(0x0000) }
     ca.ppu_a12(0x1000)
     assert !ca.irq()

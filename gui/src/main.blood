@@ -58,6 +58,7 @@ pub struct State {
     pub cheat_text: str
     pub slot: Option<ui.ExternalSlot>
     pub live: ui.ImageId
+    pub rgba: Vec<u8>
 }
 
 priv fn fresh_state() -> State {
@@ -86,6 +87,7 @@ priv fn fresh_state() -> State {
         cheat_text: "",
         slot: .None,
         live: ui.ImageId.none(),
+        rgba: [],
     }
 }
 
@@ -592,19 +594,19 @@ priv fn refresh_slots(mut s: State) needs { std.sys.Fs } {
     }
 }
 
-priv fn upload_frame(handle: u64, s: State) needs { ui.WindowHost } {
+priv fn upload_frame(handle: u64, mut s: State) needs { ui.WindowHost } {
     if handle != 0 && s.slot is .Some(slot) {
         let rgb = nes.frame_rgb_with(s.machine.ppu.fb, s.machine.ppu.scanline_emph, nes.default_palette())
-        let px: Vec<u8> = []
+        s.rgba.clear()
         let i: u64 = 0
         while i < 61440 {
-            px.push(rgb[i * 3])
-            px.push(rgb[i * 3 + 1])
-            px.push(rgb[i * 3 + 2])
-            px.push(255)
+            s.rgba.push(rgb[i * 3])
+            s.rgba.push(rgb[i * 3 + 1])
+            s.rgba.push(rgb[i * 3 + 2])
+            s.rgba.push(255)
             i += 1
         }
-        let _ = ui.WindowHost.upload_external(handle, slot.raw.to_u64(), px.view_of(), 256, 240, 256 * 4, ui.pixel_order_raw(ui.PixelOrder.Rgba8))
+        let _ = ui.WindowHost.upload_external(handle, slot.raw.to_u64(), s.rgba.view_of(), 256, 240, 256 * 4, ui.pixel_order_raw(ui.PixelOrder.Rgba8))
     }
 }
 
@@ -694,7 +696,6 @@ pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, GuiAudio, std.sys.Hos
             s.controls_dirty = false
             save_gui_binds(GuiBinds { p1: s.binds1.clone(), p2: s.binds2.clone() })
         }
-        refresh_slots(mut s)
         if s.audio_ok {
             let pads: [u8; 2] = [0, 0]
             let _ = GuiAudio.poll_pads(mut pads[..])
@@ -702,8 +703,11 @@ pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, GuiAudio, std.sys.Hos
             s.pad2 = pads[1]
         }
         drain_audio(mut s)
+        if s.loaded && s.sidebar {
+            refresh_slots(mut s)
+        }
         if s.loaded {
-            upload_frame(r.window_handle(ui.app.MAIN), s)
+            upload_frame(r.window_handle(ui.app.MAIN), mut s)
         }
         let pump = r.begin_pre_shell()
         loop {

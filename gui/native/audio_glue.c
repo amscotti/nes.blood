@@ -3,7 +3,11 @@
 #include <SDL3/SDL.h>
 #include <stdint.h>
 
-#define NES_AUDIO_CAP_BYTES 9600
+/* The GUI turn pump drains irregularly (uploads, file IO between turns),
+   so allow roughly a second of queued samples instead of the SDL
+   frontend's tight 9600-byte window cap. Steady-state latency stays at
+   about one frame because we only queue what the APU produced. */
+#define NES_AUDIO_CAP_BYTES 65536
 #define NES_STICK_DEADZONE 12000
 
 static SDL_AudioStream *g_audio;

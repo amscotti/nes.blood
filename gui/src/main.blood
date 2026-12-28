@@ -15,7 +15,7 @@ pub enum Msg {
     StepOnce
     Tick
     Quit
-    Tab(u8)
+    ToggleSidebar
     SetRom(str)
     SetMuted(bool)
     SetScale(i64)
@@ -47,7 +47,10 @@ pub struct State {
     pub status: str
     pub paused: bool
     pub held: u8
-    pub tab: u8
+    pub pad1: u8
+    pub pad2: u8
+    pub sidebar: bool
+    pub audio_ok: bool
     pub settings: nes.Settings
     pub binds1: [str; 8]
     pub binds2: [str; 8]
@@ -72,7 +75,10 @@ priv fn fresh_state() -> State {
         status: "No ROM loaded",
         paused: false,
         held: 0,
-        tab: 0,
+        pad1: 0,
+        pad2: 0,
+        sidebar: true,
+        audio_ok: false,
         settings: nes.Settings.default(),
         binds1: binds.p1,
         binds2: binds.p2,
@@ -121,8 +127,6 @@ pub struct UiStyles {
     pub bezel: ui.StyleId
     pub primary: ui.StyleId
     pub secondary: ui.StyleId
-    pub tab_idle: ui.StyleId
-    pub tab_active: ui.StyleId
     pub body: ui.StyleId
     pub muted: ui.StyleId
     pub faint: ui.StyleId
@@ -141,8 +145,6 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         bezel: v.style(ui.Style { bg: .Some(ui.Color.srgb(10u8, 10u8, 12u8, 1.0)), radius: 16.0, pad: ui.Insets.all(10.0), border: .Some(t.border), border_w: 1.0 }),
         primary: v.style(ui.Style { bg: .Some(accent), hover_bg: .Some(ui.Color.over_srgb(accent, on_accent, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(accent, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 0.12)), radius: 9.0, pad: ui.Insets.xy(14.0, 8.0), color: .Some(on_accent) }),
         secondary: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.07)), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12)), radius: 9.0, pad: ui.Insets.xy(12.0, 8.0), color: .Some(t.text) }),
-        tab_idle: v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), color: .Some(t.muted) }),
-        tab_active: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.10)), radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), color: .Some(t.text) }),
         body: v.style(ui.Style { color: .Some(t.text) }),
         muted: v.style(ui.Style { color: .Some(t.muted) }),
         faint: v.style(ui.Style { color: .Some(t.subtle) }),
@@ -152,7 +154,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         chip_off: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05)), radius: 8.0, pad: ui.Insets.xy(8.0, 7.0), color: .Some(t.muted), border: .Some(t.border), border_w: 1.0 }),
     }
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, Msg.PauseToggle)
         v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, Msg.Reset)
@@ -164,188 +166,197 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods {}, Msg.Press(0x02))
         v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Press(0x08))
         v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Press(0x01))
-        v.row("header", ui.Box { gap: 12.0 }) { mut v =>
-            v.text("title", "nes.blood", styles.title)
-            v.button_styled("tab_library", "Library", if s.tab == 0 { styles.tab_active } else { styles.tab_idle }, Msg.Tab(0))
-            v.button_styled("tab_settings", "Settings", if s.tab == 1 { styles.tab_active } else { styles.tab_idle }, Msg.Tab(1))
-            v.button_styled("tab_controls", "Controls", if s.tab == 2 { styles.tab_active } else { styles.tab_idle }, Msg.Tab(2))
-            v.button_styled("tab_help", "Help", if s.tab == 3 { styles.tab_active } else { styles.tab_idle }, Msg.Tab(3))
-        }
-        if s.tab == 0 {
-            draw_library(mut v, s, styles)
-        } else if s.tab == 1 {
-            draw_settings(mut v, s, styles)
-        } else if s.tab == 2 {
-            draw_controls(mut v, s, styles)
+        if !s.loaded {
+            v.row("header", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("open", "Open ROM...", styles.primary, Msg.Browse)
+                v.button_styled("panel", if s.sidebar { "Hide panel" } else { "Show panel" }, styles.secondary, Msg.ToggleSidebar)
+                v.spacer("header_sp", .Fill, .Fixed { pt: 1.0 })
+                v.text("header_status", "No ROM loaded", styles.faint)
+            }
         } else {
-            draw_help(mut v, s, styles)
-        }
-    }
-}
-
-priv fn draw_library(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
-    v.row("main", ui.Box { gap: 16.0, h: .Fill }) { mut v =>
-        v.col("screen", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.col("bezel", ui.Box { style: styles.bezel, align: .Center }) { mut v =>
-                if s.loaded {
-                    v.image("view", ui.Size { w: 600.0, h: 563.0 }, s.live)
-                } else {
-                    v.col("empty", ui.Box { w: .Fixed { pt: 600.0 }, h: .Fixed { pt: 563.0 }, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
-                        v.text("empty_title", "No ROM loaded", styles.title)
-                        v.text("empty_hint", "Open a .nes file to start playing.", styles.muted)
-                        v.button_styled("empty_open", "Open ROM...", styles.primary, Msg.Browse)
-                    }
-                }
-            }
-            v.row("transport", ui.Box { gap: 8.0, w: .Fixed { pt: 620.0 } }) { mut v =>
-                v.button_styled("pause", if s.paused { "Resume" } else { "Pause" }, styles.secondary, Msg.PauseToggle)
-                v.button_styled("reset", "Reset", styles.secondary, Msg.Reset)
-                v.spacer("transport_sp", .Fill, .Fixed { pt: 1.0 })
-                v.text("frame", "Frame ${s.machine.ppu.frame}", styles.muted)
+            v.row("header", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("open", "Open...", styles.secondary, Msg.Browse)
+                v.button_styled("panel", if s.sidebar { "Hide panel" } else { "Show panel" }, styles.secondary, Msg.ToggleSidebar)
+                v.spacer("header_sp", .Fill, .Fixed { pt: 1.0 })
+                v.text("header_status", base_name(s.rom_path), styles.muted)
             }
         }
-        v.scroll("inspector", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 14.0 }) { mut v =>
-            v.col("rom_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-                v.text("rom_heading", "ROM", styles.heading)
-                if s.loaded {
-                    v.text("rom_name", base_name(s.rom_path), styles.body)
-                } else {
-                    v.text("rom_name", "No ROM loaded", styles.faint)
-                }
-                v.field("rom", "Path", s.rom_path, ui.FieldSpec {}, { move t => Msg.SetRom(t) })
-                v.row("rom_buttons", ui.Box { gap: 8.0 }) { mut v =>
-                    v.button_styled("browse", "Open...", styles.primary, Msg.Browse)
-                    v.button_styled("load", "Load", styles.secondary, Msg.Load)
-                }
-                v.text("status", s.status, styles.muted)
-            }
-            if !s.settings.recents.is_empty() {
-                v.col("recent_panel", ui.Box { style: styles.panel, gap: 8.0 }) { mut v =>
-                    v.text("recent_heading", "RECENT", styles.heading)
-                    let ri: u64 = 0
-                    while ri < s.settings.recents.len() {
-                        v.row("recent_${ri}", ui.Box { gap: 8.0 }) { mut v =>
-                            v.on_click(Msg.LoadRecent(ri.to_u8()))
-                            v.text("recent_name_${ri}", base_name(s.settings.recents[ri]), styles.body)
+        v.row("main", ui.Box { gap: 16.0, h: .Fill }) { mut v =>
+            v.col("screen", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.col("bezel", ui.Box { style: styles.bezel, align: .Center }) { mut v =>
+                    if s.loaded {
+                        v.image("view", ui.Size { w: 600.0, h: 563.0 }, s.live)
+                    } else {
+                        v.col("empty", ui.Box { w: .Fixed { pt: 600.0 }, h: .Fixed { pt: 563.0 }, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                            v.text("empty_title", "No ROM loaded", styles.title)
+                            v.text("empty_hint", "Open a .nes file to start playing.", styles.muted)
+                            v.button_styled("empty_open", "Open ROM...", styles.primary, Msg.Browse)
                         }
-                        ri += 1
                     }
                 }
+                v.row("transport", ui.Box { gap: 8.0, w: .Fixed { pt: 620.0 } }) { mut v =>
+                    v.button_styled("pause", if s.paused { "Resume" } else { "Pause" }, styles.secondary, Msg.PauseToggle)
+                    v.button_styled("reset", "Reset", styles.secondary, Msg.Reset)
+                    v.spacer("transport_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.text("frame", "Frame ${s.machine.ppu.frame}", styles.muted)
+                }
             }
-            v.col("slots_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-                v.text("slots_heading", "SAVE SLOTS", styles.heading)
-                v.grid("slots", ui.Box { gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]) { mut v =>
-                    let n: u64 = 1
-                    while n <= 9 {
-                        let occupied = s.slot_exists[n - 1]
-                        let msg = if occupied { Msg.SlotLoad(n.to_u8()) } else { Msg.SlotSave(n.to_u8()) }
-                        v.button_styled("slot_${n}", if occupied { "${n} •" } else { "${n}" }, if occupied { styles.chip_on } else { styles.chip_off }, msg)
-                        n += 1
+            if s.sidebar {
+                v.scroll("inspector", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 14.0 }) { mut v =>
+                    draw_panel_rom(mut v, s, styles)
+                    if !s.settings.recents.is_empty() {
+                        draw_panel_recent(mut v, s, styles)
                     }
-                }
-                v.text("slots_hint", "Select a filled slot to load it, or an empty slot to save there.", styles.faint)
-            }
-            v.col("cheat_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-                v.text("cheat_heading", "CHEATS", styles.heading)
-                v.field("cheat", "Game Genie code", s.cheat_text, ui.FieldSpec {}, { move t => Msg.SetCheatText(t) })
-                v.row("cheat_row", ui.Box { gap: 8.0 }) { mut v =>
-                    v.button_styled("cheat_add", "Add", styles.primary, Msg.CheatAdd)
-                    v.button_styled("cheat_clear", "Clear", styles.secondary, Msg.CheatClear)
-                }
-                if s.machine.cart.cheats.len() > 0 {
-                    v.text("cheat_count", "${s.machine.cart.cheats.len()} active", styles.muted)
-                } else {
-                    v.text("cheat_count", "None active", styles.faint)
+                    draw_panel_slots(mut v, s, styles)
+                    draw_panel_cheats(mut v, s, styles)
+                    draw_panel_display(mut v, s, styles)
+                    draw_panel_audio(mut v, s, styles)
+                    draw_panel_rewind(mut v, s, styles)
+                    draw_panel_controls(mut v, s, styles)
+                    draw_panel_help(mut v, s, styles)
                 }
             }
         }
     }
 }
 
-priv fn draw_settings(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
-    v.scroll("settings", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-        v.col("display_panel", ui.Box { style: styles.panel, gap: 12.0 }) { mut v =>
-            v.text("set_display", "DISPLAY", styles.heading)
-            v.row("scale_row", ui.Box { gap: 8.0 }) { mut v =>
-                v.text("scale_label", "Scale", styles.body)
-                let i: u64 = 1
-                while i <= 6 {
-                    v.button_styled("scale_${i}", "${i}x", if s.settings.scale == i.to_i64() { styles.chip_on } else { styles.chip_off }, Msg.SetScale(i.to_i64()))
-                    i += 1
-                }
-            }
-            v.toggle_on_styled("aspect", "4:3 aspect", s.settings.aspect == 1, styles.secondary, { b => Msg.SetAspect(b) })
-            v.toggle_on_styled("fullscreen", "Fullscreen on launch", s.settings.fullscreen == 1, styles.secondary, { b => Msg.SetFullscreen(b) })
+priv fn draw_panel_rom(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("rom_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
+        v.text("rom_heading", "ROM", styles.heading)
+        if s.loaded {
+            v.text("rom_name", base_name(s.rom_path), styles.body)
+        } else {
+            v.text("rom_name", "No ROM loaded", styles.faint)
         }
-        v.col("audio_panel", ui.Box { style: styles.panel, gap: 12.0 }) { mut v =>
-            v.text("set_audio", "AUDIO", styles.heading)
-            v.row("vol_row", ui.Box { gap: 8.0 }) { mut v =>
-                v.text("vol_label", "Volume", styles.body)
-                v.button_styled("vol_down", "−", styles.secondary, Msg.VolStep(-10))
-                v.text("vol_value", "${resolved_volume(s)}%", styles.muted)
-                v.button_styled("vol_up", "+", styles.secondary, Msg.VolStep(10))
-            }
-            v.toggle_on_styled("mute", "Mute", s.settings.mute == 1, styles.secondary, { b => Msg.SetMuted(b) })
+        v.field("rom", "Path", s.rom_path, ui.FieldSpec {}, { move t => Msg.SetRom(t) })
+        v.row("rom_buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("browse", "Open...", styles.primary, Msg.Browse)
+            v.button_styled("load", "Load", styles.secondary, Msg.Load)
         }
-        v.col("rewind_panel", ui.Box { style: styles.panel, gap: 12.0 }) { mut v =>
-            v.text("set_rewind", "REWIND HISTORY", styles.heading)
-            v.row("rewind_row", ui.Box { gap: 8.0 }) { mut v =>
-                let i: u64 = 0
-                while i < 6 {
-                    let secs = rewind_choice(i)
-                    v.button_styled("rewind_${i}", if s.settings.rewind_seconds == secs { "${secs}s •" } else { "${secs}s" }, if s.settings.rewind_seconds == secs { styles.chip_on } else { styles.chip_off }, Msg.SetRewind(secs))
-                    i += 1
-                }
-            }
-            v.text("rewind_note", "Hold Backspace in the player to rewind.", styles.faint)
-        }
-        v.text("set_note", "Saved automatically to settings.json — shared with the SDL player.", styles.faint)
+        v.text("status", s.status, styles.muted)
     }
 }
 
-priv fn draw_controls(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
-    v.scroll("controls", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-        v.col("p1_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-            v.text("ctl_p1", "PLAYER 1", styles.heading)
-            let i: u64 = 0
-            while i < 8 {
-                v.row("p1_row_${i}", ui.Box { gap: 12.0 }) { mut v =>
-                    v.text("p1_label_${i}", bind_label(i), styles.body)
-                    v.field("p1_${i}", "", s.binds1[i], ui.FieldSpec { w: .Fixed { pt: 170.0 } }, { move t => Msg.SetBind(1, i.to_u8(), t) })
-                }
+priv fn draw_panel_recent(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("recent_panel", ui.Box { style: styles.panel, gap: 8.0 }) { mut v =>
+        v.text("recent_heading", "RECENT", styles.heading)
+        let ri: u64 = 0
+        while ri < s.settings.recents.len() {
+            v.row("recent_${ri}", ui.Box { gap: 8.0 }) { mut v =>
+                v.on_click(Msg.LoadRecent(ri.to_u8()))
+                v.text("recent_name_${ri}", base_name(s.settings.recents[ri]), styles.body)
+            }
+            ri += 1
+        }
+    }
+}
+
+priv fn draw_panel_slots(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("slots_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
+        v.text("slots_heading", "SAVE SLOTS", styles.heading)
+        v.grid("slots", ui.Box { gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]) { mut v =>
+            let n: u64 = 1
+            while n <= 9 {
+                let occupied = s.slot_exists[n - 1]
+                let msg = if occupied { Msg.SlotLoad(n.to_u8()) } else { Msg.SlotSave(n.to_u8()) }
+                v.button_styled("slot_${n}", if occupied { "${n} •" } else { "${n}" }, if occupied { styles.chip_on } else { styles.chip_off }, msg)
+                n += 1
+            }
+        }
+        v.text("slots_hint", "Select a filled slot to load it, or an empty slot to save there.", styles.faint)
+    }
+}
+
+priv fn draw_panel_cheats(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("cheat_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
+        v.text("cheat_heading", "CHEATS", styles.heading)
+        v.field("cheat", "Game Genie code", s.cheat_text, ui.FieldSpec {}, { move t => Msg.SetCheatText(t) })
+        v.row("cheat_row", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("cheat_add", "Add", styles.primary, Msg.CheatAdd)
+            v.button_styled("cheat_clear", "Clear", styles.secondary, Msg.CheatClear)
+        }
+        if s.machine.cart.cheats.len() > 0 {
+            v.text("cheat_count", "${s.machine.cart.cheats.len()} active", styles.muted)
+        } else {
+            v.text("cheat_count", "None active", styles.faint)
+        }
+    }
+}
+
+priv fn draw_panel_display(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("display_panel", ui.Box { style: styles.panel, gap: 12.0 }) { mut v =>
+        v.text("set_display", "DISPLAY", styles.heading)
+        v.row("scale_row", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("scale_label", "Scale", styles.body)
+            let i: u64 = 1
+            while i <= 6 {
+                v.button_styled("scale_${i}", "${i}x", if s.settings.scale == i.to_i64() { styles.chip_on } else { styles.chip_off }, Msg.SetScale(i.to_i64()))
                 i += 1
             }
         }
-        v.col("p2_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-            v.text("ctl_p2", "PLAYER 2", styles.heading)
-            let j: u64 = 0
-            while j < 8 {
-                v.row("p2_row_${j}", ui.Box { gap: 12.0 }) { mut v =>
-                    v.text("p2_label_${j}", bind_label(j), styles.body)
-                    v.field("p2_${j}", "", s.binds2[j], ui.FieldSpec { w: .Fixed { pt: 170.0 } }, { move t => Msg.SetBind(2, j.to_u8(), t) })
-                }
-                j += 1
-            }
-        }
-        v.text("ctl_note", "SDL key names (arrows, letters, F-keys…). Saved to controls.json; applied by the SDL player.", styles.faint)
+        v.toggle_on_styled("aspect", "4:3 aspect", s.settings.aspect == 1, styles.secondary, { b => Msg.SetAspect(b) })
+        v.toggle_on_styled("fullscreen", "Fullscreen on launch", s.settings.fullscreen == 1, styles.secondary, { b => Msg.SetFullscreen(b) })
     }
 }
 
-priv fn draw_help(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
-    v.col("help", ui.Box { gap: 14.0 }) { mut v =>
-        v.col("help_play", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-            v.text("help_t1", "Playing", styles.title)
-            v.text("help_1", "Open a .nes ROM, then play the preview with the keyboard: arrows are the D-pad, X is A, Z is B, Enter is Start, and Space is A. Buttons hold for 120ms per press in this preview.", styles.body)
-            v.text("help_2", "P pauses, R resets, Esc quits. Save slots and cheats in the Library apply to the preview machine.", styles.body)
+priv fn draw_panel_audio(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("audio_panel", ui.Box { style: styles.panel, gap: 12.0 }) { mut v =>
+        v.text("set_audio", "AUDIO", styles.heading)
+        v.row("vol_row", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("vol_label", "Volume", styles.body)
+            v.button_styled("vol_down", "−", styles.secondary, Msg.VolStep(-10))
+            v.text("vol_value", "${resolved_volume(s)}%", styles.muted)
+            v.button_styled("vol_up", "+", styles.secondary, Msg.VolStep(10))
         }
-        v.col("help_shared", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-            v.text("help_t2", "Settings and controls", styles.title)
-            v.text("help_3", "Settings and Controls are shared with the SDL frontend (nes.blood play): the same settings.json and controls.json, saved as you change them here.", styles.body)
+        v.toggle_on_styled("mute", "Mute", s.settings.mute == 1, styles.secondary, { b => Msg.SetMuted(b) })
+    }
+}
+
+priv fn draw_panel_rewind(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("rewind_panel", ui.Box { style: styles.panel, gap: 12.0 }) { mut v =>
+        v.text("set_rewind", "REWIND HISTORY", styles.heading)
+        v.row("rewind_row", ui.Box { gap: 8.0 }) { mut v =>
+            let i: u64 = 0
+            while i < 6 {
+                let secs = rewind_choice(i)
+                v.button_styled("rewind_${i}", if s.settings.rewind_seconds == secs { "${secs}s •" } else { "${secs}s" }, if s.settings.rewind_seconds == secs { styles.chip_on } else { styles.chip_off }, Msg.SetRewind(secs))
+                i += 1
+            }
         }
-        v.col("help_limits", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
-            v.text("help_t3", "About this preview", styles.title)
-            v.text("help_4", "No audio or gamepad in the preview yet, and .nes files only (no .zip). The SDL player remains the full-featured player.", styles.body)
+        v.text("rewind_note", "Hold Backspace in the player to rewind. Settings save automatically and are shared with the SDL player.", styles.faint)
+    }
+}
+
+priv fn draw_panel_controls(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("controls_panel", ui.Box { style: styles.panel, gap: 10.0 }) { mut v =>
+        v.text("ctl_heading", "CONTROLS", styles.heading)
+        v.text("ctl_p1", "Player 1", styles.body)
+        let i: u64 = 0
+        while i < 8 {
+            v.row("p1_row_${i}", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("p1_label_${i}", bind_label(i), styles.body)
+                v.field("p1_${i}", "", s.binds1[i], ui.FieldSpec { w: .Fixed { pt: 150.0 } }, { move t => Msg.SetBind(1, i.to_u8(), t) })
+            }
+            i += 1
         }
+        v.text("ctl_p2", "Player 2", styles.body)
+        let j: u64 = 0
+        while j < 8 {
+            v.row("p2_row_${j}", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("p2_label_${j}", bind_label(j), styles.body)
+                v.field("p2_${j}", "", s.binds2[j], ui.FieldSpec { w: .Fixed { pt: 150.0 } }, { move t => Msg.SetBind(2, j.to_u8(), t) })
+            }
+            j += 1
+        }
+        v.text("ctl_note", "SDL key names; saved to controls.json for the SDL player.", styles.faint)
+    }
+}
+
+priv fn draw_panel_help(mut v: ui.View<Msg>, s: State, styles: UiStyles) {
+    v.col("help_panel", ui.Box { style: styles.panel, gap: 8.0 }) { mut v =>
+        v.text("help_heading", "HELP", styles.heading)
+        v.text("help_1", "Play the preview with the keyboard: arrows are the D-pad, X is A, Z is B, Enter is Start, Space is A. P pauses, R resets, Esc quits. Hide the panel for a clean screen.", styles.body)
+        v.text("help_2", "Sound and gamepads work in the preview. Cheats and save slots live in this panel so the game screen stays clean.", styles.faint)
     }
 }
 
@@ -361,6 +372,7 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Reset => {
             if s.loaded {
                 s.machine.power_cycle()
+                s.machine.apu.capture = true
                 s.held = 0
             }
         },
@@ -372,12 +384,12 @@ priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Tick => {
             if s.loaded && !s.paused {
-                s.machine.set_buttons(1, s.held)
-                s.machine.set_buttons(2, 0)
+                s.machine.set_buttons(1, s.held | s.pad1)
+                s.machine.set_buttons(2, s.pad2)
                 s.machine.run_one_frame()
             }
         },
-        .Tab(n) => s.tab = n,
+        .ToggleSidebar => s.sidebar = !s.sidebar,
         .SetRom(text) => s.rom_path = text,
         .SetMuted(b) => {
             s.settings.mute = if b { 1 } else { 0 }
@@ -487,9 +499,11 @@ priv fn try_load(mut s: State) needs { std.sys.Fs } {
         },
     }
     s.machine = nes.Machine.power_on(move cart)
+    s.machine.apu.capture = true
     s.loaded = true
     s.paused = false
     s.held = 0
+    s.sidebar = false
     s.status = "Loaded. Arrows/X/Z/Enter play."
     note_recent(mut s)
 }
@@ -553,6 +567,7 @@ priv fn load_slot(mut s: State, n: u8) needs { std.sys.Fs } {
         },
     }
     if ok {
+        s.machine.apu.capture = true
         s.status = "Loaded slot ${n.to_u64()}"
         s.paused = false
     } else {
@@ -590,7 +605,30 @@ priv fn upload_frame(handle: u64, s: State) needs { ui.WindowHost } {
 
 // Turn pump mirrors ui.app.run's loop so the spike owns the state directly
 // (Machine is not Copy) and can do file IO / uploads between turns.
-pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
+priv fn scale_samples_gui(mut samples: Vec<i16>, volume: i64) {
+    let i: u64 = 0
+    while i < samples.len() {
+        let v = samples[i].to_i64() * volume / 100
+        samples[i] = if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v }.to_i16()
+        i += 1
+    }
+}
+
+priv fn drain_audio(mut s: State) needs { GuiAudio } {
+    if !s.loaded || !s.audio_ok {
+        return
+    }
+    let samples = s.machine.apu.take_samples()
+    if s.settings.mute == 1 || s.paused {
+        return
+    }
+    scale_samples_gui(mut samples, resolved_volume(s))
+    if !samples.is_empty() {
+        GuiAudio.queue_audio(samples.view_of(), samples.len().to_i32())
+    }
+}
+
+pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, GuiAudio, std.sys.Host } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = fresh_state()
@@ -609,6 +647,10 @@ pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
     if ui.ExternalSlot.new(1u32) is .Some(slot) {
         s.slot = .Some(slot)
         s.live = ui.ImageId.external(slot)
+    }
+    s.audio_ok = GuiAudio.open_audio() != 0
+    if !s.audio_ok {
+        s.status = "Audio unavailable on this system"
     }
     let opened = false
     let clean = true
@@ -648,6 +690,13 @@ pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
             save_gui_binds(GuiBinds { p1: s.binds1.clone(), p2: s.binds2.clone() })
         }
         refresh_slots(mut s)
+        if s.audio_ok {
+            let pads: [u8; 2] = [0, 0]
+            let _ = GuiAudio.poll_pads(mut pads[..])
+            s.pad1 = pads[0]
+            s.pad2 = pads[1]
+        }
+        drain_audio(mut s)
         if s.loaded {
             upload_frame(r.window_handle(ui.app.MAIN), s)
         }
@@ -663,6 +712,7 @@ pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
                         if s.controls_dirty {
                             save_gui_binds(GuiBinds { p1: s.binds1.clone(), p2: s.binds2.clone() })
                         }
+                        GuiAudio.close_audio()
                         clean = true
                         return 0u8
                     }
@@ -695,11 +745,12 @@ pub fn run() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
         }
         clean = true
     }
+    GuiAudio.close_audio()
     0u8
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.Host.Live, std.sys.Host } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, GuiAudio, std.sys.Host } {
         gui.run()
     }
 }

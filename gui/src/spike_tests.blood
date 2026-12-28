@@ -19,11 +19,14 @@ test "load message defers to the loop and rom path edits stick" {
     assert s.want_load
 }
 
-test "tabs settings and volume edits mark settings dirty" {
+test "sidebar toggle and settings edits mark settings dirty" {
     let s = fresh_state()
     let c = ui.Cmds.new()
-    on(mut s, Msg.Tab(1), mut c)
-    assert s.tab == 1
+    assert s.sidebar
+    on(mut s, Msg.ToggleSidebar, mut c)
+    assert !s.sidebar
+    on(mut s, Msg.ToggleSidebar, mut c)
+    assert s.sidebar
     on(mut s, Msg.SetScale(2), mut c)
     assert s.settings.scale == 2
     assert s.settings_dirty
@@ -68,12 +71,10 @@ test "draw runs headless against the fake shell" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert s.status == "No ROM loaded"
     let s2 = fresh_state()
-    s2.tab = 1
+    s2.sidebar = false
     let _ = w.step_with(s2, mut sh, ui.OutlineText {}, draw)
     let s3 = fresh_state()
-    s3.tab = 2
+    s3.loaded = true
+    s3.sidebar = true
     let _ = w.step_with(s3, mut sh, ui.OutlineText {}, draw)
-    let s4 = fresh_state()
-    s4.tab = 3
-    let _ = w.step_with(s4, mut sh, ui.OutlineText {}, draw)
 }

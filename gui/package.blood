@@ -10,6 +10,18 @@ Package {
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
     ]
     ffi: Ffi {
-        symbols: ["blood_ui_desktop_*"]
+        symbols: ["blood_ui_desktop_*", "nes_sdl_*"]
+        linux: Link {
+            c_sources: ["native/audio_glue.c"]
+            c_flags: ["-I/usr/local/include"]
+            libs: ["SDL3"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+        macos: Link {
+            c_sources: ["native/audio_glue.c"]
+            c_flags: ["-I/opt/homebrew/include"]
+            libs: ["SDL3"]
+            ld_flags: ["-L/usr/local/lib", "-L/opt/homebrew/lib", "-Wl,-rpath,@loader_path/../lib", "-Wl,-rpath,/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
     }
 }

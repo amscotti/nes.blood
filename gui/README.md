@@ -37,8 +37,12 @@ blood build gui.main -o ../bin/nes.blood-gui
 
 ## Limitations found
 
-- Audio and gamepads are not in `pkg/ui`; a production frontend still
-  needs the SDL glue (split: audio/pad only) or new backends.
+- Audio/gamepads are not in `pkg/ui`; the GUI uses a small audio/pad-only
+  SDL glue (`gui/native/audio_glue.c`) for APU playback at the settings
+  volume/mute and two polling gamepads. The main screen is clean by
+  design: no in-window title or tab bar, and the inspector sidebar
+  (ROM/Recent/Slots/Cheats/Display/Audio/Rewind/Controls/Help) hides
+  automatically once a ROM loads and toggles from the header.
 - `poll_inputs_with` wants a `Copy` app state, which `Machine` is not;
   the Runner turn-pump pattern (state owned by the loop) is the way.
 - Styling is raw: buttons/toggles/field render mostly as text in the

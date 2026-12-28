@@ -123,7 +123,7 @@ static void apply_aspect(void) {
 
 static uint8_t read_pad(int p, const bool *kb, int blk0, int blk1) {
     uint8_t b = 0;
-    for (int i = 0; i < 8; i++)
+    if (kb) for (int i = 0; i < 8; i++)
         if (kb[g_bind[p][i]] && !((p == 0 && i == 3 && blk0) || (p == 1 && i == 3 && blk1))) b |= (uint8_t)(1u << i);
     if (g_pad[p]) {
         for (int i = 0; i < 8; i++) if (SDL_GetGamepadButton(g_pad[p], g_gp[p][i])) b |= (uint8_t)(1u << i);
@@ -218,6 +218,37 @@ void nes_sdl_present(const uint8_t *rgb) {
     if (!rgb || !g_texture || !g_renderer) return;
     SDL_UpdateTexture(g_texture, NULL, rgb, 256 * 3);
     SDL_RenderClear(g_renderer); SDL_RenderTexture(g_renderer, g_texture, NULL, NULL); SDL_RenderPresent(g_renderer);
+}
+
+/* Audio/gamepad-only entry points for frontends without an SDL window
+   (the pkg/ui GUI): init just the audio + gamepad subsystems. */
+int nes_sdl_open_audio(void) {
+    if (g_audio) return 1;
+    if (!SDL_Init(SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) return 0;
+    if (!g_lock) g_lock = SDL_CreateMutex();
+    if (!g_lock) return 0;
+    nes_sdl_reset_binds();
+    if (!(g_audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &(SDL_AudioSpec){ SDL_AUDIO_S16, 1, 48000 }, NULL, NULL))) return 0;
+    SDL_ResumeAudioStreamDevice(g_audio);
+    int count = 0; SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    if (ids) { for (int i = 0; i < count; i++) open_gamepad(ids[i]); SDL_free(ids); }
+    return 1;
+}
+int nes_sdl_poll_pads(uint8_t *buttons) {
+    if (!buttons) return 0;
+    buttons[0] = buttons[1] = 0;
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_EVENT_GAMEPAD_ADDED) open_gamepad(e.gdevice.which);
+        else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) { int s = pad_slot(e.gdevice.which); if (s >= 0) { SDL_CloseGamepad(g_pad[s]); g_pad[s] = NULL; } }
+    }
+    buttons[0] = read_pad(0, NULL, 0, 0);
+    buttons[1] = read_pad(1, NULL, 0, 0);
+    return 1;
+}
+void nes_sdl_close_audio(void) {
+    if (g_audio) { SDL_DestroyAudioStream(g_audio); g_audio = NULL; }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO | SDL_INIT_GAMEPAD);
 }
 
 void nes_sdl_queue_audio(const int16_t *samples, int count) {

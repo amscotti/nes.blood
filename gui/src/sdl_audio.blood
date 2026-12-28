@@ -1,0 +1,8 @@
+namespace gui
+
+extern service GuiAudio {
+    fn open_audio() -> i32 = "nes_sdl_open_audio"
+    fn queue_audio(@ptr samples: [i16], count: i32) = "nes_sdl_queue_audio"
+    fn poll_pads(@ptr mut buttons: [u8]) -> i32 = "nes_sdl_poll_pads"
+    fn close_audio() = "nes_sdl_close_audio"
+}

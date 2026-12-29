@@ -1,5 +1,7 @@
 # nes.blood
 
+[![BloodPkg](https://bloodpkg.org/badge/amscotti/nes.blood.svg)](https://bloodpkg.org/pkg/amscotti/nes.blood/)
+
 An experiment in building a Nintendo Entertainment System (NES) emulator in [Blood](https://github.com/anomalyco/blood) 0.0.25 — capable of playing real games. The CPU, PPU, APU, cartridge mappers, and controllers are all implemented in Blood in this repository; SDL3 is used only for the window, keyboard, gamepad, and audio, through `native/sdl_glue.c`.
 
 ![nes.blood running The Legend of Zelda at its title screen](docs/nes.blood.png)
